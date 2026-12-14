@@ -51,7 +51,7 @@ class PhaseTimer:
         if other >= 0.05:
             parts.append(f"altro {other:.1f}s")
         head = f"esito={outcome}"
-        for key in ("tentativi", "parent", "periodo"):
+        for key in ("tentativi", "parent", "periodo", "ordine"):
             if self.info.get(key) is not None:
                 head += f" {key}={self.info[key]}"
         return f"{head} totale={total:.1f}s | " + " · ".join(parts)

@@ -82,3 +82,18 @@ def save_to_semantic_cache(query_vector, original_query, answer, sources, topic_
 
 def generate_sub_topics_key(selected_sub_topics):
    return ",".join(sorted(selected_sub_topics))
+
+
+def clear_topic_cache(topic_id):
+    """Cancella le risposte in cache di un archivio: servono quando cambia il modo di
+    rispondere (per esempio i dati personali ammessi o no, vedi admin_routes)."""
+    if not state.qdrant_client:
+        log.warning(f"Qdrant non disponibile: cache dell'archivio '{topic_id}' non svuotata.")
+        return
+    state.qdrant_client.delete(
+        collection_name=CACHE_COLLECTION,
+        points_selector=models.FilterSelector(filter=models.Filter(must=[
+            models.FieldCondition(key="topic_id", match=models.MatchValue(value=topic_id)),
+        ])),
+    )
+    log.info(f"✓ Cache dell'archivio '{topic_id}' svuotata.")

@@ -55,7 +55,8 @@ dbl.get_db_connection = lambda: Conn()
 
 c = sqlite3.connect(DB_PATH)
 c.executescript("""
-CREATE TABLE topics (topic_id TEXT PRIMARY KEY, description TEXT, aliases TEXT, prompt TEXT, public_access INT DEFAULT 0);
+CREATE TABLE topics (topic_id TEXT PRIMARY KEY, description TEXT, aliases TEXT, prompt TEXT, public_access INT DEFAULT 0,
+  personal_data_allowed INT NOT NULL DEFAULT 1);
 CREATE TABLE sub_topics (id INTEGER PRIMARY KEY, topic_id TEXT REFERENCES topics(topic_id) ON DELETE CASCADE, sub_topic_id TEXT,
   description TEXT, description_long TEXT, chunk_size INT, chunk_overlap INT, parent_chunk_size INT, use_markdown_splitter INT);
 CREATE TABLE parent_documents (id TEXT, topic_id TEXT, sub_topic_id TEXT, source TEXT, file_name TEXT, parent_index INT, content TEXT, metadata TEXT);
@@ -182,8 +183,25 @@ check(cl.put(f"{ADM}/topics/nuovo/subtopics/serie", headers=A, json={"descriptio
 data = cl.get(f"{ADM}/topics", headers=A).json
 new = next(t for t in data["items"] if t["topic_id"] == "nuovo")
 check(new["public_access"] is True and new["sub_topics"][0]["description"] == "Serie 2", "elenco archivi aggiornato")
+check(new["personal_data_allowed"] is True, "dati personali ammessi di base")
 check("general" in data["prompts"] and "query_rewriter" not in data["prompts"], "solo i prompt selezionabili")
 check(sorted(data["prompts"]) == ["atti", "general", "greenlees"], f"i grader dei prompt non sono selezionabili: {data['prompts']}")
+
+# --- dati personali: il cambio svuota la cache dell'archivio, la stessa scelta no
+import admin_routes  # noqa: E402
+svuotate = []
+admin_routes._clear_topic_cache = svuotate.append
+body = {"description": "Nuovo", "prompt": "general", "public_access": True}
+check(cl.put(f"{ADM}/topics/nuovo", headers=A, json={**body, "personal_data_allowed": "no"}).status_code == 422,
+      "dati personali: solo vero o falso")
+check(cl.put(f"{ADM}/topics/nuovo", headers=A, json={**body, "personal_data_allowed": False}).status_code == 200
+      and svuotate == ["nuovo"], f"dati personali non ammessi: cache svuotata ({svuotate})")
+new = next(t for t in cl.get(f"{ADM}/topics", headers=A).json["items"] if t["topic_id"] == "nuovo")
+check(new["personal_data_allowed"] is False, "dati personali non ammessi salvati")
+check(cl.put(f"{ADM}/topics/nuovo", headers=A, json={**body, "personal_data_allowed": False}).status_code == 200
+      and svuotate == ["nuovo"], "stessa scelta: cache non toccata")
+check(cl.put(f"{ADM}/topics/nuovo", headers=A, json=body).status_code == 200 and svuotate == ["nuovo", "nuovo"],
+      "senza il campo si torna al default (ammessi), e la cache si svuota")
 check(cl.delete(f"{ADM}/topics/atti/subtopics/determine", headers=A).status_code == 409, "sottocategoria con documenti: non si elimina")
 
 # --- siti

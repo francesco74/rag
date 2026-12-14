@@ -12,7 +12,7 @@ Analyze the <chat_history>, the <last_query>, and the <verified_concepts>.
 - If <verified_concepts> is empty, or a concept listed is clearly irrelevant to the query, ignore it and follow the general rules below.
 - CRITICAL: verified_concepts NEVER changes the user's intent. It only provides vocabulary. If the detected concept contradicts what the user asked, ignore the concept.
 
-You MUST output exclusively a valid JSON object with five keys:
+You MUST output exclusively a valid JSON object with six keys:
 
 - "standalone_query" (string): The user's intent rewritten as a self-contained question,
   resolving any pronouns or references to previous messages. Do NOT change geographical
@@ -47,6 +47,14 @@ You MUST output exclusively a valid JSON object with five keys:
     - In follow-up questions, resolve the period from the history as you do for standalone_query ("e quelli del 2024?" → 2024).
     - When date_range is set, do NOT repeat the period in "search_queries" or "keywords" (the filter already handles it); keep it in "standalone_query".
 
+- "order" (object or null): set it when the user asks for documents by their POSITION IN TIME rather than by topic: "la determina più recente", "l'ultima delibera", "le ultime 5 determine", "gli atti più recenti sulla viabilità", "il primo decreto adottato", "la delibera più vecchia". Format: {{"direction": "desc" or "asc", "count": integer or null, "subject": string or null}}. The system then retrieves the documents ordered by their date, instead of by similarity: a similarity search cannot tell which document is the newest.
+    - "direction": "desc" for the most recent / latest / last ("più recente", "ultima", "ultimi", "nuovi"); "asc" for the oldest / first ("più vecchia", "prima", "primi").
+    - "count": how many documents the user wants: 1 for a singular request ("la più recente", "l'ultima"); the number when given ("le ultime 5" → 5); null for a plural without a number ("le ultime determine").
+    - "subject": the topic the documents must be about, WITHOUT the ordering words and WITHOUT the bare document type: "gli ultimi atti sulla viabilità" → "viabilità"; "l'ultima determina di affidamento di servizi" → "affidamento di servizi". null when the user names only the type of document or nothing ("la determina più recente", "gli ultimi atti", "l'ultima delibera").
+    - Leave "order" null when "ultimo"/"recente" does not ask for an ordering of documents: "le ultime novità sul lavoro agile" (topic: novità), "l'ultimo comma dell'articolo 5", "aggiornamenti recenti" in a follow-up on a topic. When in doubt, null.
+    - "order" combines with "date_range": "l'ultima determina del 2025" → order {{"direction": "desc", "count": 1, "subject": null}} and date_range 2025.
+    - When "order" is set, write "search_queries" and "keywords" about the subject only, without the ordering words ("recente", "ultima", "ultimi"): those words match unrelated text (e.g. "l'ultima seduta di gara").
+
 Respond with ONLY the JSON object, no preamble, no markdown fences.
 </instructions>
 
@@ -64,7 +72,8 @@ Output:
   ],
   "coverage_targets": [],
   "keywords": ["lavori", "Castelnuovo", "Garfagnana"],
-  "date_range": null
+  "date_range": null,
+  "order": null
 }}
 </example>
 
@@ -86,7 +95,8 @@ Output:
   ],
   "coverage_targets": ["Castelnuovo di Garfagnana", "Barga", "Gallicano", "Piazza al Serchio", "Coreglia"],
   "keywords": ["lavori", "Garfagnana"],
-  "date_range": null
+  "date_range": null,
+  "order": null
 }}
 </example>
 
@@ -109,7 +119,8 @@ Output:
   ],
   "coverage_targets": ["Castelnuovo di Garfagnana", "Barga", "Gallicano", "Piazza al Serchio", "Coreglia"],
   "keywords": ["lavoro agile", "telelavoro", "Garfagnana"],
-  "date_range": null
+  "date_range": null,
+  "order": null
 }}
 </example>
 
@@ -129,7 +140,8 @@ Output:
   ],
   "coverage_targets": [],
   "keywords": ["DVR", "valutazione rischi", "sicurezza"],
-  "date_range": null
+  "date_range": null,
+  "order": null
 }}
 </example>
 
@@ -147,7 +159,8 @@ Output:
   ],
   "coverage_targets": [],
   "keywords": ["uffici pubblici", "modalità lavoro", "flessibilità"],
-  "date_range": null
+  "date_range": null,
+  "order": null
 }}
 </example>
 
@@ -167,7 +180,8 @@ Output:
   ],
   "coverage_targets": [],
   "keywords": ["lavoro agile", "telelavoro", "aggiornamenti"],
-  "date_range": null
+  "date_range": null,
+  "order": null
 }}
 </example>
 
@@ -185,7 +199,8 @@ Output:
   ],
   "coverage_targets": [],
   "keywords": ["sindaco", "Barga"],
-  "date_range": null
+  "date_range": null,
+  "order": null
 }}
 </example>
 
@@ -201,7 +216,8 @@ Output:
   ],
   "coverage_targets": [],
   "keywords": ["affidamento", "servizi", "determina"],
-  "date_range": {{"from": "2024-01-01", "to": "2024-12-31"}}
+  "date_range": {{"from": "2024-01-01", "to": "2024-12-31"}},
+  "order": null
 }}
 </example>
 
@@ -217,7 +233,42 @@ Output:
   ],
   "coverage_targets": [],
   "keywords": ["DUP", "2025-2027", "scuole"],
-  "date_range": null
+  "date_range": null,
+  "order": null
+}}
+</example>
+
+<example>
+<chat_history></chat_history>
+<last_query>Mi illustri la determina più recente?</last_query>
+<verified_concepts></verified_concepts>
+Output:
+{{
+  "standalone_query": "Mi illustri la determina più recente?",
+  "search_queries": [
+    "determina"
+  ],
+  "coverage_targets": [],
+  "keywords": ["determina"],
+  "date_range": null,
+  "order": {{"direction": "desc", "count": 1, "subject": null}}
+}}
+</example>
+
+<example>
+<chat_history></chat_history>
+<last_query>Quali sono gli ultimi atti sulla manutenzione dei ponti?</last_query>
+<verified_concepts></verified_concepts>
+Output:
+{{
+  "standalone_query": "Quali sono gli ultimi atti sulla manutenzione dei ponti?",
+  "search_queries": [
+    "manutenzione dei ponti"
+  ],
+  "coverage_targets": [],
+  "keywords": ["manutenzione", "ponti"],
+  "date_range": null,
+  "order": {{"direction": "desc", "count": null, "subject": "manutenzione dei ponti"}}
 }}
 </example>
 

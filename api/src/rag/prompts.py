@@ -45,24 +45,35 @@ def grader_name(prompt_name):
     return candidate if prompt_exists(candidate) else DEFAULT_GRADER
 
 
-def get_topic_prompt(topic_id):
-    """Recupera il template del prompt associato al topic. Ritorna 'general' come fallback."""
+def get_topic_settings(topic_id):
+    """Impostazioni del topic per la risposta: {"prompt": nome del prompt (general se
+    vuoto o inesistente), "personal_data_allowed": se la risposta può contenere dati
+    personali (altrimenti omissis, vedi generation.remove_personal_data)}. Con il
+    database non raggiungibile: general e dati ammessi, il default della colonna."""
+    result = {"prompt": DEFAULT_PROMPT, "personal_data_allowed": True}
     conn = get_db_connection()
     if not conn:
-        return DEFAULT_PROMPT
+        return result
 
     try:
         with conn.cursor(dictionary=True) as cursor:
-            cursor.execute("SELECT prompt FROM topics WHERE topic_id = %s", (topic_id,))
-            row = cursor.fetchone()
-            # Se il campo prompt è NULL, vuoto o indica un file che non c'è: general
-            name = row['prompt'] if row and row.get('prompt') else DEFAULT_PROMPT
-            if not prompt_exists(name):
-                log.warning(f"Topic '{topic_id}': prompt '{name}' inesistente, uso '{DEFAULT_PROMPT}'.")
-                return DEFAULT_PROMPT
-            return name
+            # SELECT *: prima della migrazione la colonna personal_data_allowed non
+            # c'è, e vale il suo default (ammessi).
+            cursor.execute("SELECT * FROM topics WHERE topic_id = %s", (topic_id,))
+            row = cursor.fetchone() or {}
+        name = row.get("prompt") or DEFAULT_PROMPT
+        if not prompt_exists(name):
+            log.warning(f"Topic '{topic_id}': prompt '{name}' inesistente, uso '{DEFAULT_PROMPT}'.")
+            name = DEFAULT_PROMPT
+        allowed = row.get("personal_data_allowed")
+        return {"prompt": name, "personal_data_allowed": True if allowed is None else bool(allowed)}
     except Exception as e:
-        log.error(f"Errore durante il recupero del prompt per il topic '{topic_id}': {e}")
-        return DEFAULT_PROMPT
+        log.error(f"Errore durante il recupero delle impostazioni del topic '{topic_id}': {e}")
+        return result
     finally:
         conn.close()
+
+
+def get_topic_prompt(topic_id):
+    """Il prompt del topic ('general' come fallback)."""
+    return get_topic_settings(topic_id)["prompt"]

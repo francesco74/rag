@@ -322,6 +322,182 @@ patch("get_reranker_pool", lambda: [LexicalReranker()])
 nm, st = run()
 check(len(nm) >= 4 and st["n_rerank_fallbacks"] == 0, "riordino lessicale scelto: risultati presenti, nessun ripiego")
 
+# ===========================================================================
+# 5. Soglia relativa di pertinenza: oltre al primo parent di ogni sottoquery,
+#    fuori chi resta sotto RELATIVE_PROB_RATIO x la probabilità migliore
+# ===========================================================================
+patch("get_reranker_pool", lambda: [reranker])
+reranker.words = ("periodo 0",)        # pertinente solo capp0 (0.95), gli altri 0.05
+nm, st = run(extra_parents=False, relative_prob_ratio=0.2)
+check(nm == ["capp0"] and st["n_not_pertinent"] >= 3, f"pertinenza: solo il parent pertinente ({nm})")
+nm, st = run(extra_parents=False, relative_prob_ratio=0.0)
+check(len(nm) == 4 and st["n_not_pertinent"] == 0, "pertinenza: soglia spenta, la quota si riempie (4)")
+reranker.words = ("cappellini",)
+nm, st = run(extra_parents=False, relative_prob_ratio=0.2)
+check(len(nm) == 4 and all(x.startswith("capp") for x in nm), "pertinenza: tutti pertinenti, quota piena")
+
+# ===========================================================================
+# 6. Documenti per data ("la determina più recente")
+# ===========================================================================
+from rag.rewriter import parse_order  # noqa: E402
+check(parse_order({"direction": "desc", "count": 1, "subject": None}) == {"direction": "desc", "count": 1, "subject": None},
+      "ordine: più recente")
+check(parse_order({"direction": "ASC", "count": "5", "subject": " ponti "}) == {"direction": "asc", "count": 5, "subject": "ponti"},
+      "ordine: crescente, numero e argomento normalizzati")
+check(parse_order(None) is None and parse_order({"direction": "random"}) is None, "ordine: assente o non valido")
+check(parse_order({"direction": "desc", "count": 0})["count"] is None, "ordine: numero non valido ignorato")
+
+c.execute("DROP TABLE parent_documents")
+c.execute("CREATE TABLE parent_documents (id TEXT, topic_id TEXT, sub_topic_id TEXT, source TEXT, "
+          "file_name TEXT, parent_index INTEGER, content TEXT, metadata TEXT)")
+ATTI = [  # nome, data, numero, oggetto
+    ("d695", "2026-05-18", "695", "SP 46 manutenzione straordinaria ponti di Ceserana"),
+    ("d700", "2026-05-18", "700", "Assegnazione del personale agli uffici"),
+    ("d650", "2026-05-10", "650", "Manutenzione del ponte sul Serchio"),
+    ("d100", "2025-01-10", "100", "Ponte del Fogliaio, conferenza dei servizi"),
+    ("dnd", None, "5", "Atto senza data"),
+]
+q = new_collection()
+pts, i = [], 0
+for name, data, numero, oggetto in ATTI:
+    meta = {"oggetto": oggetto, "numero": numero, **({"data": data} if data else {})}
+    for k in range(3):
+        c.execute("INSERT INTO parent_documents VALUES (?,?,?,?,?,?,?,?)",
+                  (f"P-{name}-{k}", "attiprovincia", "determine", f"sicraweb://{name}", f"{name}.pdf", k,
+                   f"Sezione {k} dell'atto {name}. " + "Testo dell'atto. " * 30, json.dumps(meta)))
+        for j in range(2):
+            i += 1
+            pts.append(models.PointStruct(id=i, vector=[1.0, 0.01 * j, 0.0], payload={
+                **meta, "content": f"Sezione {k} dell'atto {name}, pezzo {j}", "parent_id": f"P-{name}-{k}",
+                "topic_id": "attiprovincia", "sub_topic_id": "determine", "source": f"sicraweb://{name}",
+                "file_name": f"{name}.pdf", "content_hash": f"o{i}", "child_index": j}))
+c.commit()
+q.upsert("document_chunks", pts)
+set_qdrant(q)
+set_setting(date_order_documents=5, date_order_max_documents=10, date_order_pool=40, relative_prob_ratio=0.2,
+            min_prob_threshold=0.02)
+
+
+def by_date(order, filters=None, exclude=None):
+    ctx, _, st = retrieve_chunks(["determina"], [[1.0, 0.0, 0.0]], [], "attiprovincia", [], filters or {},
+                                 order=order, exclude_parent_ids=exclude, task_id="t")
+    return [it["parent_id"] for it in ctx], ctx, st
+
+
+ids, ctx, st = by_date({"direction": "desc", "count": 1, "subject": None})
+check(ids == ["P-d700-0", "P-d700-1"], f"per data: la più recente, a parità di data il numero più alto ({ids})")
+check(st.get("order") == "desc" and "dal più recente" in ctx[0]["query_text"], "per data: statistiche e provenienza")
+ids, _, st = by_date({"direction": "desc", "count": None, "subject": None})
+check(ids == ["P-d700-0", "P-d695-0", "P-d650-0", "P-d100-0", "P-dnd-0"],
+      f"per data: le ultime, una sezione ciascuna; il posto libero all'atto senza data, in fondo ({ids})")
+check(st.get("n_undated") == 1, f"per data: documenti senza data contati ({st.get('n_undated')})")
+ids, _, _ = by_date({"direction": "asc", "count": 1, "subject": None})
+check(ids == ["P-d100-0", "P-d100-1"], f"per data: la meno recente ({ids})")
+ids, _, _ = by_date({"direction": "desc", "count": 1, "subject": None}, filters={"data": {"lte": "2026-05-12"}})
+check(ids == ["P-d650-0", "P-d650-1"], f"per data: con il periodo della domanda ({ids})")
+reranker.words = ("ponti", "ponte")
+ids, _, _ = by_date({"direction": "desc", "count": 1, "subject": "ponti"})
+check(ids[:1] == ["P-d695-0"] and all(x.startswith("P-d695") for x in ids),
+      f"per data con argomento: la più recente pertinente, non quella sul personale ({ids})")
+ids, _, _ = by_date({"direction": "desc", "count": 2, "subject": "ponti"})
+check([x.split("-")[1] for x in ids] == ["d695", "d695", "d650", "d650"],
+      f"per data con argomento: le due più recenti pertinenti ({ids})")
+check(not any(x.startswith("P-d700") for x in ids), "per data con argomento: escluso l'atto non pertinente")
+ids, ctx, _ = by_date({"direction": "desc", "count": 1, "subject": None},
+                      exclude={"P-d700-0", "P-d700-1"})
+check(ids == [], "per data: parent già usati esclusi (ultimo tentativo vuoto)")
+
+# --- atti con allegati (Sicr@Web: una source per file, "sicraweb://<uid>::<file>")
+FILES = [  # tag, uid, file, data, numero, vettore della sezione 1
+    ("a900det", "a900", "doc_a900_det_00900_20-05-2026.pdf", "2026-05-20", "900", [0.7, 0.7, 0.0]),
+    ("a900rel", "a900", "doc_a900_relazione tecnica.pdf", "2026-05-20", "900", [1.0, 0.0, 0.0]),
+    ("a900cmp", "a900", "doc_a900_computo metrico.pdf", "2026-05-20", "900", [0.7, 0.7, 0.0]),
+    ("b800all", "b800", "doc_b800_allegato A.pdf", "2026-05-19", "800", [0.7, 0.7, 0.0]),
+]
+OGGETTI = {"a900": "Lavori sulle strade provinciali", "b800": "Fornitura di cancelleria"}
+pts = []
+for tag, uid, fname, data, numero, vec1 in FILES:
+    meta = {"oggetto": OGGETTI[uid], "numero": numero, "data": data}
+    src = f"sicraweb://{uid}::{fname}"
+    for k in range(3):
+        c.execute("INSERT INTO parent_documents VALUES (?,?,?,?,?,?,?,?)",
+                  (f"P-{tag}-{k}", "attiprovincia", "determine", src, fname, k,
+                   f"Sezione {k} di {fname}. " + "Testo. " * 30, json.dumps(meta)))
+        i += 1
+        pts.append(models.PointStruct(id=i, vector=vec1 if k == 1 else [0.7, 0.7, 0.0], payload={
+            **meta, "content": f"Sezione {k} di {fname}", "parent_id": f"P-{tag}-{k}",
+            "topic_id": "attiprovincia", "sub_topic_id": "determine", "source": src,
+            "file_name": fname, "content_hash": f"a{i}", "child_index": 0}))
+c.commit()
+q.upsert("document_chunks", pts)
+reranker.words = ()
+ids, _, _ = by_date({"direction": "desc", "count": None, "subject": None})
+check(ids == ["P-a900det-0", "P-b800all-0", "P-d700-0", "P-d695-0", "P-d650-0"],
+      f"per data con allegati: un posto per atto, il documento principale; senza, il file trovato ({ids})")
+reranker.words = ("strade",)
+ids, ctx, _ = by_date({"direction": "desc", "count": 1, "subject": "strade"})
+check(ids == ["P-a900det-0", "P-a900rel-1"],
+      f"per data con argomento trovato in un allegato: documento principale e sezione dell'allegato ({ids})")
+ids, _, _ = by_date({"direction": "desc", "count": 5, "subject": "strade"})
+check(ids == ["P-a900det-0"], f"per data con argomento, un posto per atto: solo il documento principale ({ids})")
+
+# --- archivio con poche date (lettere: data solo su alcune)
+LETTERE = [  # nome, data, testo, vettore
+    ("L1", "1950-03-01", "Lettera da Firenze sul British Institute", [0.0, 0.2, 1.0]),
+    ("L2", None, "Lettera da Firenze agli amici", [0.0, 0.0, 1.0]),
+    ("L3", None, "Altra lettera da Firenze", [0.0, 0.1, 1.0]),
+    ("L4", None, "Ancora Firenze, in primavera", [0.0, 0.3, 1.0]),
+    ("L5", None, "Il giardino della villa", [0.0, 0.4, 1.0]),
+    ("L6", None, "Firenze e Roma", [0.0, 0.5, 1.0]),
+    ("L7", None, "Firenze, ultima nota", [0.0, 0.6, 1.0]),
+    ("L8", None, "Firenze, appunti", [0.0, 0.7, 1.0]),
+]
+pts = []
+for name, data, testo, vec in LETTERE:
+    meta = {"mittente": "Ian Greenlees", **({"data": data} if data else {})}
+    for k in range(2):
+        c.execute("INSERT INTO parent_documents VALUES (?,?,?,?,?,?,?,?)",
+                  (f"P-{name}-{k}", "greenlees", "corrispondenza", f"lettere/{name}.pdf", f"{name}.pdf", k,
+                   f"Sezione {k}. {testo}. " + "Testo. " * 30, json.dumps(meta)))
+        i += 1
+        pts.append(models.PointStruct(id=i, vector=vec, payload={
+            **meta, "content": f"{testo}, sezione {k}", "parent_id": f"P-{name}-{k}",
+            "topic_id": "greenlees", "sub_topic_id": "corrispondenza", "source": f"lettere/{name}.pdf",
+            "file_name": f"{name}.pdf", "content_hash": f"l{i}", "child_index": 0}))
+c.commit()
+q.upsert("document_chunks", pts)
+
+
+def letters(order):
+    ctx, _, st = retrieve_chunks(["lettera"], [[0.0, 0.0, 1.0]], [], "greenlees", [], {},
+                                 order=order, task_id="t")
+    return [it["parent_id"] for it in ctx], st
+
+
+reranker.words = ("firenze",)
+ids, st = letters({"direction": "desc", "count": 1, "subject": "Firenze"})
+check(ids == ["P-L1-0", "P-L1-1"] and st.get("n_undated") == 0,
+      f"poche date: la lettera con data basta a riempire l'unico posto ({ids})")
+ids, st = letters({"direction": "desc", "count": 2, "subject": "Firenze"})
+docs = list(dict.fromkeys(x.split("-")[1] for x in ids))
+check(docs == ["L1", "L2", "L3", "L4", "L6"] and st.get("n_undated") == 4,
+      f"poche date: prima quella con data, poi le pertinenti senza data fino a 5 posti, non quella sul giardino ({docs})")
+c.execute("DELETE FROM parent_documents WHERE id LIKE 'P-L1-%'")
+c.commit()
+q.delete("document_chunks", points_selector=models.FilterSelector(filter=models.Filter(must=[
+    models.FieldCondition(key="source", match=models.MatchValue(value="lettere/L1.pdf"))])))
+ids, st = letters({"direction": "desc", "count": 1, "subject": "Firenze"})
+docs = list(dict.fromkeys(x.split("-")[1] for x in ids))
+check(docs == ["L2", "L3", "L4", "L6", "L7"] and st.get("n_undated") == 5,
+      f"senza date, con argomento: 5 posti alle lettere pertinenti ({docs})")
+ids, st = letters({"direction": "desc", "count": 1, "subject": None})
+docs = list(dict.fromkeys(x.split("-")[1] for x in ids))
+check(docs == ["L2", "L3", "L4", "L5", "L6"] and st.get("n_undated") == 5,
+      f"senza date, senza argomento: 5 posti alle lettere più simili alla domanda ({docs})")
+check(worker._query_for_generator("Domanda?", {"n_undated": 0}) == "Domanda?"
+      and "non hanno una data" in worker._query_for_generator("Domanda?", {"n_undated": 3}),
+      "nota al generatore solo con documenti senza data")
+
 if "--snapshot" in sys.argv:
     pathlib.Path(sys.argv[sys.argv.index("--snapshot") + 1]).write_text(
         json.dumps(SNAPSHOT, ensure_ascii=False, indent=1, sort_keys=True))

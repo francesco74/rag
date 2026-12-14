@@ -6,9 +6,9 @@ caricati dalla cartella giusta, concetti passati al rewriter, contesto con
 metadati e testo ripulito, citazioni risolte, cache e metriche. Concetti
 cercati sulle sole domande dell'utente; risposta che non rispetta le esclusioni
 della domanda bocciata dal grader ("constraints") e rifatta. Grader del prompt del
-topic (atti_grader); dati personali: filtro su codici fiscali, IBAN ed email, poi
-pulizia con gli omissis della risposta bocciata e, solo se restano fino all'ultimo
-tentativo, risposta non mostrata; prompt inesistente: general.
+topic (atti_grader); dati personali, negli archivi che non li ammettono: espressioni
+regolari, poi la lista dei dati chiesta al modello e sostituita con omissis (con le sole
+espressioni regolari se la chiamata non riesce); prompt inesistente: general.
 
 Uso:  python api/tests/test_task.py      (esce con 1 se qualcosa fallisce)
 """
@@ -29,8 +29,8 @@ def patch(name, value):
 DB = tempfile.mktemp()
 c = sqlite3.connect(DB)
 c.execute("CREATE TABLE parent_documents (id TEXT, topic_id TEXT, sub_topic_id TEXT, source TEXT, file_name TEXT, content TEXT, metadata TEXT)")
-c.execute("CREATE TABLE topics (topic_id TEXT, prompt TEXT)")
-c.execute("INSERT INTO topics VALUES ('attiprovincia', 'atti')")
+c.execute("CREATE TABLE topics (topic_id TEXT, prompt TEXT, personal_data_allowed INT NOT NULL DEFAULT 1)")
+c.execute("INSERT INTO topics VALUES ('attiprovincia', 'atti', 0)")
 for i in range(3):
     c.execute("INSERT INTO parent_documents VALUES (?, 'attiprovincia', 'determine', ?, ?, ?, ?)",
               (f"P{i}", f"sicraweb://{i}", f"det_{i}.pdf", f"Determina {i}: lavori scuola Viareggio liceo&nbsp;&nbsp;&nbsp;Carducci", json.dumps({"oggetto": f"Lavori {i}", "numero": str(i)})))
@@ -85,8 +85,9 @@ prompts_seen = {}
 REWRITER_DATE_RANGE = None   # periodo restituito dal rewriter finto
 GRADER_VERDICTS = []         # verdetti da restituire in ordine prima del PASS
 GEN_ANSWER = "<p>A Viareggio: lavori al liceo Carducci <i>[1]</i>.</p>"
-redazioni = []               # richieste di pulizia con gli omissis
-PULIZIA_RIESCE = True        # la pulizia finta toglie il nome (False: lo lascia)
+ricerche = []                # richieste della lista dei dati personali
+DATI_PERSONALI = []          # lista restituita dal modello finto
+RICERCA_RIESCE = True        # False: la chiamata solleva un'eccezione
 class FakeLLM:
     def generate_json(self, model, prompt, with_meta=False, **kw):
         prompts_seen[model] = prompt
@@ -97,9 +98,11 @@ class FakeLLM:
         elif model == "GEN":
             raw = json.dumps({"is_found": True, "is_general_knowledge": False,
                               "answer": GEN_ANSWER})
-        elif "You remove personal data" in prompt:   # pulizia con gli omissis
-            redazioni.append(prompt)
-            raw = json.dumps({"answer": GEN_ANSWER.replace("Mario Rossi", "omissis") if PULIZIA_RIESCE else GEN_ANSWER})
+        elif "You find the personal data" in prompt:   # lista dei dati personali
+            ricerche.append(prompt)
+            if not RICERCA_RIESCE:
+                raise RuntimeError("modello non raggiungibile")
+            raw = json.dumps({"personal_data": DATI_PERSONALI})
         elif GRADER_VERDICTS:
             raw = json.dumps(GRADER_VERDICTS.pop(0))
         else:
@@ -176,49 +179,62 @@ check(res.get("status") == "success" and "tentativi=2" in summaries[-1], f"bocci
 check("includeva documenti che la richiesta esclude" in prompts_seen.get("RW", ""), "istruzione del nuovo tentativo sui vincoli")
 
 # --- grader del prompt del topic e prompt inesistente
-from rag.prompts import get_topic_prompt, grader_name
-check("omissis" in prompts_seen.get("GR", "") and '"privacy"' in prompts_seen.get("GR", ""),
-      "topic con prompt atti: grader atti_grader")
+from rag.prompts import get_topic_prompt, get_topic_settings, grader_name, load_prompt_template
+check(load_prompt_template("atti_grader").split("GENERAL KNOWLEDGE:")[0] in prompts_seen.get("GR", "")
+      and '"privacy"' not in prompts_seen.get("GR", ""), "topic con prompt atti: grader atti_grader, senza la privacy")
+check("DATA PRIVACY RULE" not in prompts_seen.get("GEN", "") and "omissis" not in prompts_seen.get("GEN", ""),
+      "il generatore non si occupa dei dati personali")
 check((grader_name("atti"), grader_name("greenlees"), grader_name("general"), grader_name(None))
       == ("atti_grader", "greenlees_grader", "grader", "grader"), "grader per prompt, altrimenti quello comune")
-c = sqlite3.connect(DB); c.execute("INSERT INTO topics VALUES ('vecchio', 'protocollo')"); c.commit(); c.close()
+c = sqlite3.connect(DB); c.execute("INSERT INTO topics (topic_id, prompt) VALUES ('vecchio', 'protocollo')"); c.commit(); c.close()
 check((get_topic_prompt("vecchio"), get_topic_prompt("attiprovincia"), get_topic_prompt("assente"))
       == ("general", "atti", "general"), "prompt inesistente o non indicato: general")
+check((get_topic_settings("vecchio")["personal_data_allowed"], get_topic_settings("attiprovincia")["personal_data_allowed"],
+       get_topic_settings("assente")["personal_data_allowed"]) == (True, False, True),
+      "dati personali: ammessi di base, non ammessi per attiprovincia")
 
-# --- atti: dati personali sostituiti da omissis nella risposta
-from rag.generation import with_omissis
+# --- espressioni regolari: codice fiscale, IBAN, email e nomi preceduti da un titolo
+from rag.generation import replace_personal_data, with_omissis
 check(with_omissis("CF RSSMRA80A01E715X, IBAN IT31 T 05034 13701 000000006237, mail mario.rossi@pec.it; CIG 88794691A0")
       == "CF omissis, IBAN omissis, mail omissis; CIG 88794691A0", "codice fiscale, IBAN ed email in omissis, il CIG resta")
-summaries.clear()
-GEN_ANSWER = "<p>Incarico, codice fiscale RSSMRA80A01E715X <i>[1]</i>.</p>"
-res = worker.process_rag_query.apply(args=["lavori sulle scuole della Versilia?", [], "attiprovincia"]).get()
-check("RSSMRA80A01E715X" not in res.get("answer", "") and "omissis" in res.get("answer", ""), f"risposta con omissis: {res.get('answer')}")
+check(with_omissis("firmato dal Dirigente Ing. Pierluigi Saletti, all'architetto Alessandra Del Rosso e al "
+                   "Geol. Dott. Marco Palazzetti; la Dr.ssa Federica Biagini; l'architetto incaricato")
+      == "firmato dal Dirigente Ing. omissis, all'architetto omissis e al Geol. Dott. omissis; "
+         "la Dr.ssa omissis; l'architetto incaricato", "nomi con titolo in omissis, il titolo resta")
 
-# --- dati personali: la risposta si ripulisce con gli omissis, senza rifare la ricerca
-summaries.clear(); saved.clear(); redazioni.clear()
-GEN_ANSWER = "<p>Incarico all'ing. Mario Rossi <i>[1]</i>.</p>"
-GRADER_VERDICTS.append({"verdict": "FAIL", "reason": "privacy", "missing_targets": [], "note": "nome"})
-res = worker.process_rag_query.apply(args=["lavori sulle scuole della Versilia?", [], "attiprovincia"]).get()
-check(res.get("answer", "").startswith("<p>Incarico all'ing. omissis") and "det_" in res.get("answer", ""),
-      f"risposta ripulita con gli omissis e citazione risolta: {res.get('answer')}")
-check(len(redazioni) == 1 and "Mario Rossi" in redazioni[0] and "[1]" in redazioni[0], "pulizia sulla risposta con i riferimenti numerici")
-check("tentativi=1" in summaries[-1] and saved and "Mario Rossi" not in saved[-1][2], "nessun nuovo giro di ricerca; in cache la versione ripulita")
+# --- sostituzione della lista del modello
+check(replace_personal_data("Rossi e Mario  Rossi, via Rossini [3]", ["Rossi", "mario rossi", "[3]", "omissis", "x"])
+      == ("omissis e omissis, via Rossini [3]", 2),
+      "dal più lungo, maiuscole e spazi indifferenti, solo parole intere; riferimenti e omissis ignorati")
 
-# --- dati personali anche dopo la pulizia, fino all'ultimo tentativo: la risposta non si mostra
-summaries.clear(); saved.clear()
-GEN_ANSWER = "<p>Incarico all'ing. Mario Rossi <i>[1]</i>.</p>"
-PULIZIA_RIESCE = False
-GRADER_VERDICTS.extend([{"verdict": "FAIL", "reason": "privacy", "missing_targets": [], "note": "nome"}] * 50)
+# --- archivio senza dati personali: espressioni regolari, poi la lista del modello
+summaries.clear(); saved.clear(); ricerche.clear()
+GEN_ANSWER = "<p>Incarico a Mario Rossi, codice fiscale RSSMRA80A01E715X <i>[1]</i>.</p>"
+DATI_PERSONALI = ["Mario  Rossi"]
 res = worker.process_rag_query.apply(args=["lavori sulle scuole della Versilia?", [], "attiprovincia"]).get()
-GRADER_VERDICTS.clear(); PULIZIA_RIESCE = True
+check(res.get("answer", "").startswith("<p>Incarico a omissis, codice fiscale omissis") and "det_" in res.get("answer", ""),
+      f"nome e codice fiscale in omissis, citazione risolta: {res.get('answer')}")
+check(len(ricerche) == 1 and "RSSMRA80A01E715X" not in ricerche[0] and "Mario Rossi" in ricerche[0] and "[1]" in ricerche[0],
+      "al modello la risposta già passata per le espressioni regolari, con i riferimenti numerici")
+check("Incarico a omissis" in prompts_seen.get("GR", "") and "tentativi=1" in summaries[-1]
+      and saved and "Mario Rossi" not in saved[-1][2], "il grader e la cache vedono la risposta con gli omissis")
+
+# --- chiamata non riuscita: restano le sole espressioni regolari
+RICERCA_RIESCE = False
+res = worker.process_rag_query.apply(args=["lavori sulle scuole della Versilia?", [], "attiprovincia"]).get()
+RICERCA_RIESCE = True
+check(res.get("status") == "success" and "codice fiscale omissis" in res.get("answer", "")
+      and "Mario Rossi" in res.get("answer", ""), f"ricerca fallita: risposta con le sole espressioni regolari: {res.get('answer')}")
+
+# --- archivio con dati personali ammessi: nessuna pulizia
+c = sqlite3.connect(DB); c.execute("UPDATE topics SET personal_data_allowed = 1 WHERE topic_id = 'attiprovincia'"); c.commit(); c.close()
+ricerche.clear()
+res = worker.process_rag_query.apply(args=["lavori sulle scuole della Versilia?", [], "attiprovincia"]).get()
+c = sqlite3.connect(DB); c.execute("UPDATE topics SET personal_data_allowed = 0 WHERE topic_id = 'attiprovincia'"); c.commit(); c.close()
+check("Mario Rossi" in res.get("answer", "") and "RSSMRA80A01E715X" in res.get("answer", "") and not ricerche,
+      "dati personali ammessi: risposta invariata, nessuna chiamata")
 GEN_ANSWER = "<p>A Viareggio: lavori al liceo Carducci <i>[1]</i>.</p>"
-redazioni = []               # richieste di pulizia con gli omissis
-PULIZIA_RIESCE = True        # la pulizia finta toglie il nome (False: lo lascia)
-check("Mario Rossi" not in res.get("answer", "") and "dati personali" in res.get("answer", "") and not saved,
-      f"risposta non mostrata né salvata in cache: {res.get('answer')}")
-check(feedback and "Mario Rossi" not in feedback[-1]["answer"], "nemmeno nel feedback automatico")
-check("riformulare" not in prompts_seen.get("RW", "") and "sostituiti con omissis" in prompts_seen.get("RW", ""),
-      "istruzione del nuovo tentativo sui dati personali")
+DATI_PERSONALI = []
 
 # --- errore: la riga di riepilogo c'è comunque
 summaries.clear()

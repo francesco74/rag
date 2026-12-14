@@ -28,7 +28,10 @@
       `prompt` varchar(100) DEFAULT NULL,
       -- Documenti originali scaricabili da chiunque (TRUE) o solo da utenti
       -- autenticati e abilitati all'archivio (FALSE), vedi api/src/files_routes.py
-      `public_access` BOOLEAN NOT NULL DEFAULT FALSE
+      `public_access` BOOLEAN NOT NULL DEFAULT FALSE,
+      -- Dati personali ammessi nelle risposte (TRUE) o sostituiti con omissis
+      -- (FALSE), vedi remove_personal_data in api/src/rag/generation.py
+      `personal_data_allowed` BOOLEAN NOT NULL DEFAULT TRUE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
     CREATE TABLE IF NOT EXISTS `sub_topics` (

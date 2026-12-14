@@ -48,7 +48,7 @@ from common.document_sessions import prune_expired
 
 from rag import state
 from rag.state import CACHE_COLLECTION
-from rag.cache import (check_semantic_cache, generate_filters_key, generate_sub_topics_key,
+from rag.cache import (check_semantic_cache, clear_topic_cache, generate_filters_key, generate_sub_topics_key,
                        save_to_semantic_cache)
 from rag.concepts import collect_concept_aliases, concept_lookup_text, find_concepts, get_concepts_by_name
 from rag.generation import evaluate_generation, generate_answer
@@ -180,6 +180,15 @@ def prune_semantic_cache():
         log.error(f"Cache pruning failed: {e}")
 
 
+@celery_app.task(name="clear_topic_cache")
+def clear_topic_cache_task(topic_id):
+    """Svuota la cache semantica di un archivio (chiesto dall'API, vedi admin_routes)."""
+    try:
+        clear_topic_cache(topic_id)
+    except Exception as e:
+        log.error(f"Svuotamento della cache dell'archivio '{topic_id}' non riuscito: {e}")
+
+
 @celery_app.task(name="prune_document_sessions")
 def prune_document_sessions():
     """Sessioni di documenti scadute (API esterne): punti Qdrant, righe MySQL, cartelle."""
@@ -213,6 +222,19 @@ def setup_periodic_tasks(sender, **kwargs):
 # ==============================================================================
 # 4. MAIN CELERY TASK
 # ==============================================================================
+
+def _query_for_generator(query, retrieval_stats):
+    """La domanda per il generatore: nella ricerca per data, se nel contesto ci sono
+    documenti senza data, una nota perché non presenti come "il più recente" un
+    documento di cui non conosce la data. Il grader riceve la domanda senza nota."""
+    undated = (retrieval_stats or {}).get("n_undated") or 0
+    if not undated:
+        return query
+    return (f"{query}\n\n(Nota: {undated} dei documenti nel contesto non hanno una data nel catalogo. "
+            f"Per ciascuno indica la data che si legge nel testo, se c'è. Non presentarne nessuno "
+            f"come il più recente o il meno recente se la sua data non è certa, e ricorda che "
+            f"l'ordine vale solo per i documenti trovati, non per tutto l'archivio.)")
+
 
 @celery_app.task(bind=True, name="rag_queue")
 def process_rag_query(self, query, history, topic_id, selected_sub_topics=None, metadata_filters=None,
@@ -293,6 +315,10 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
     # testuale (alias in alternativa, vedi build_keyword_groups).
     active_concepts = []
     question_dates = None
+    # Documenti chiesti per data ("la determina più recente"): cercati in ordine di
+    # data invece che per somiglianza, fuori dalla cache semantica (la risposta
+    # cambia a ogni atto nuovo). Resta quello della domanda originale nei retry.
+    question_order = None
     try:
         # 1. Lookup concettuale sul testo grezzo (ultimi turni + query corrente):
         #    nomi di zone e concetti tecnici sono quasi sempre espliciti, quindi
@@ -321,6 +347,7 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
                                     verified_concepts=verified_concepts)
         active_concepts = verified_concepts
         question_dates = rewritten_data.get("date_range")
+        question_order = rewritten_data.get("order")
 
         standalone_query = rewritten_data.get("standalone_query", query)
         primary_vector = phases.run("embedding", embed_query, standalone_query)
@@ -335,8 +362,12 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
         coverage_targets = rewritten_data.get("coverage_targets", [])
         db_aliases = collect_concept_aliases(verified_concepts)
 
-        if standalone_query not in search_queries:
-                    search_queries.insert(0, standalone_query)
+        if question_order:
+            # Una sola ricerca: sull'argomento, se c'è (serve il suo vettore).
+            search_queries = [question_order.get("subject") or standalone_query]
+            phases.info["ordine"] = question_order["direction"]
+        elif standalone_query not in search_queries:
+            search_queries.insert(0, standalone_query)
         vectors_list = phases.run("embedding", embed_queries_batch, search_queries)
         all_keywords = list(set(extracted_keywords + db_aliases))
             
@@ -383,7 +414,8 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
             **({"_deep_search": True} if deep_search else {}),
         })
 
-        cached = phases.run("cache", check_semantic_cache, primary_vector, topic_id, st_key, filters_key)
+        cached = (None if question_order else
+                  phases.run("cache", check_semantic_cache, primary_vector, topic_id, st_key, filters_key))
         if cached:
             log.info(f"[{task_id}] Cache HIT. Returning cached response.")
             log_rag_metrics(
@@ -417,6 +449,7 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
             query_semantic_vector=concept_vector,
             rerank_size=rerank_size,
             concepts=active_concepts,
+            order=question_order,
             task_id=task_id,
             **profile_kwargs(0, task_id=task_id, deep_search=deep_search)
         )
@@ -461,7 +494,7 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
         # A. Generazione (JSON Mode)
         try:
             gen_result = phases.run("generazione", generate_answer,
-                standalone_query, context, topic_id,
+                _query_for_generator(standalone_query, retrieval_stats), context, topic_id,
                 search_queries=search_queries,
                 coverage_targets=coverage_targets,
                 task_id=task_id,
@@ -484,7 +517,6 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
         is_satisfactory, fail_reason, missing_targets = phases.run("grader", evaluate_generation,
             gen_result, standalone_query, coverage_targets=coverage_targets, task_id=task_id
         )
-        answer = gen_result.get("answer", answer)  # eventualmente ripulita con gli omissis
         if attempts_metrics:
             attempts_metrics[-1]["grader_reason"] = fail_reason
             attempts_metrics[-1]["missing_targets"] = missing_targets
@@ -507,12 +539,6 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
                             f"esterna perché i documenti recuperati non coprivano tutti gli aspetti richiesti. "
                             f"Mantieni la stessa intenzione e lo stesso ambito, ma cerca documenti più specifici "
                             f"sugli aspetti rimasti scoperti."
-                        )
-                    elif fail_reason == "privacy":
-                        retry_instruction = (
-                            f"La risposta precedente per '{standalone_query}' conteneva dati personali. "
-                            f"Mantieni la stessa intenzione: nella risposta i dati personali vanno sostituiti "
-                            f"con omissis."
                         )
                     elif fail_reason == "constraints":
                         retry_instruction = (
@@ -570,7 +596,9 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
                     coverage_targets = retry_data.get("coverage_targets", coverage_targets)
                     extracted_keywords = list(set(extracted_keywords + collect_concept_aliases(retry_concepts)))
 
-                    if standalone_query not in search_queries:
+                    if question_order:
+                        search_queries = [question_order.get("subject") or standalone_query]
+                    elif standalone_query not in search_queries:
                         search_queries.insert(0, standalone_query)
                     
                     # 3. Rieseguiamo il Batch Embedding e il Retrieval Multi-Query
@@ -586,6 +614,7 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
                         query_semantic_vector=retry_concept_vector,
                         rerank_size=rerank_size,
                         concepts=active_concepts,
+                        order=question_order,
                         task_id=task_id,
                         **profile_kwargs(attempt, task_id=task_id, deep_search=deep_search)
                     )
@@ -611,6 +640,7 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
                         query_semantic_vector=concept_vector,
                         rerank_size=rerank_size,
                         concepts=active_concepts,
+                        order=question_order,
                         task_id=f"{task_id}-FALLBACK",
                         **profile_kwargs(settings.max_model_retries - 1, task_id=task_id, deep_search=deep_search)
                     )
@@ -622,7 +652,7 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
                     else:
                         context, sources = final_context, final_sources
                         gen_result = phases.run("generazione", generate_answer,
-                            standalone_query, context, topic_id,
+                            _query_for_generator(standalone_query, final_stats), context, topic_id,
                             search_queries=search_queries,
                             coverage_targets=coverage_targets,
                             task_id=f"{task_id}-FALLBACK",
@@ -638,7 +668,6 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
                             coverage_targets=coverage_targets,
                             task_id=f"{task_id}-FALLBACK",
                         )
-                        answer = gen_result.get("answer", answer)  # eventualmente ripulita con gli omissis
                         if attempts_metrics:
                             attempts_metrics[-1]["grader_reason"] = fail_reason
                             attempts_metrics[-1]["missing_targets"] = missing_targets
@@ -662,14 +691,6 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
         )
         answer = "<p>Non sono riuscito a trovare la risposta nei documenti che ho analizzato.</p>"
 
-    # Dati personali: se nemmeno la pulizia con gli omissis (evaluate_generation) è bastata
-    # all'ultimo tentativo, la risposta non si mostra (né finisce nel feedback automatico
-    # qui sotto, che la salva).
-    if fail_reason == "privacy":
-        log.warning(f"[{task_id}] Tentativi esauriti con dati personali nella risposta: risposta non mostrata.")
-        answer = ("<p>Non posso mostrare la risposta perché conteneva dati personali. "
-                  "Prova a riformulare la domanda.</p>")
-
     # ==========================================================
     # FEEDBACK NEGATIVO AUTOMATICO
     # ==========================================================
@@ -689,7 +710,7 @@ def _run_rag_query(task_id, query, history, topic_id, selected_sub_topics, metad
     # ==========================================================
     try:
         # Evitiamo di mettere in cache risposte troppo brevi o palesemente vuote
-        if answer and is_satisfactory and len(answer) > 20:
+        if answer and is_satisfactory and len(answer) > 20 and not question_order:
             phases.run("cache", save_to_semantic_cache,
                 primary_vector, 
                 standalone_query, 

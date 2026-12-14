@@ -38,6 +38,32 @@ def parse_date_range(raw, task_id="UNKNOWN"):
     return out or None
 
 
+def parse_order(raw, task_id="UNKNOWN"):
+    """
+    Ordinamento per data chiesto nella domanda ("la determina più recente", "le ultime
+    5 delibere"), dal campo order del rewriter: {"direction": "desc"|"asc", "count":
+    intero|None, "subject": testo|None}. None se assente o non valido: senza un
+    ordinamento sicuro si cerca come sempre, per somiglianza.
+    """
+    if not isinstance(raw, dict):
+        return None
+    direction = str(raw.get("direction") or "").strip().lower()
+    if direction not in ("desc", "asc"):
+        if raw:
+            log.warning(f"[{task_id}] [REWRITER] order ignorato: direction={raw.get('direction')!r}")
+        return None
+    count = raw.get("count")
+    try:
+        count = int(count) if count not in (None, "") else None
+    except (TypeError, ValueError):
+        count = None
+    if count is not None and count < 1:
+        count = None
+    subject = raw.get("subject")
+    subject = str(subject).strip() if isinstance(subject, str) and subject.strip() else None
+    return {"direction": direction, "count": count, "subject": subject}
+
+
 def transform_query(history, query, task_id="UNKNOWN", verified_concepts=None):
     """
     Transform conversational query into standalone query + search facets + keywords.
@@ -92,12 +118,16 @@ def transform_query(history, query, task_id="UNKNOWN", verified_concepts=None):
         # Periodo degli atti chiesto dall'utente ("fatti nel 2025"), applicato
         # dal worker come filtro sulla data: None se la domanda non ne ha.
         date_range = parse_date_range(data.get("date_range"), task_id)
+        # Documenti chiesti per posizione nel tempo ("la più recente"): il worker
+        # li cerca ordinati per data invece che per somiglianza.
+        order = parse_order(data.get("order"), task_id)
 
         log.info(
             f"[{task_id}] [REWRITER] ✓ Query processata. "
             f"Standalone: '{standalone}' | Facets: {len(searches)} | Keywords: {len(keywords)} | "
             f"Coverage: {len(coverage)}"
             + (f" | Periodo: {date_range.get('gte', '…')} → {date_range.get('lte', '…')}" if date_range else "")
+            + (f" | Ordine: {order}" if order else "")
         )
 
         log.debug(f"Standalone query: {standalone}")
@@ -110,6 +140,7 @@ def transform_query(history, query, task_id="UNKNOWN", verified_concepts=None):
             "keywords": keywords,
             "coverage_targets": coverage,
             "date_range": date_range,
+            "order": order,
         }
 
     except Exception as e:
@@ -118,4 +149,4 @@ def transform_query(history, query, task_id="UNKNOWN", verified_concepts=None):
             exc_info=True
         )
         return {"standalone_query": query, "search_queries": [query], "keywords": [], "coverage_targets": [],
-                "date_range": None}
+                "date_range": None, "order": None}

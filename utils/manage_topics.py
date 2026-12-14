@@ -4,6 +4,7 @@ il container dell'API. Il resto della configurazione e le sottocategorie si
 gestiscono dal sito di amministrazione.
 
     python -m utils.manage_topics add mio_archivio --description "Descrizione" --prompt general
+    python -m utils.manage_topics add atti_ente --description "Atti" --prompt atti --no-personal-data
     python -m utils.manage_topics delete mio_archivio --dry-run
     python -m utils.manage_topics delete mio_archivio
     python -m utils.manage_topics list
@@ -21,7 +22,8 @@ from common.db_logger import get_db_connection, init_db_pool
 
 ARCHIVE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,99}$")
 PROMPTS_DIR = pathlib.Path(__file__).resolve().parents[1] / "prompts"
-RESERVED_PROMPTS = {"grader", "query_rewriter"}
+# Prompt che non sono di un archivio (come in api/src/admin_routes.py, _available_prompts)
+RESERVED_PROMPTS = {"grader", "query_rewriter", "personal_data"}
 
 
 def _conn():
@@ -35,7 +37,8 @@ def _conn():
 def cmd_add(args):
     if not ARCHIVE_ID_RE.match(args.topic_id):
         sys.exit(f"Identificativo non valido: '{args.topic_id}' (lettere minuscole, cifre, _ e -).")
-    available = sorted(p.name for p in PROMPTS_DIR.iterdir() if p.is_file() and p.name not in RESERVED_PROMPTS)
+    available = sorted(p.name for p in PROMPTS_DIR.iterdir() if p.is_file() and p.name not in RESERVED_PROMPTS
+                       and not p.name.endswith("_grader"))
     if args.prompt not in available:
         sys.exit(f"Prompt '{args.prompt}' inesistente. Disponibili: {', '.join(available)}.")
     conn = _conn()
@@ -44,8 +47,9 @@ def cmd_add(args):
         cur.execute("SELECT 1 FROM topics WHERE topic_id = %s", (args.topic_id,))
         if cur.fetchone():
             sys.exit(f"L'archivio '{args.topic_id}' esiste già: nessuna modifica.")
-        cur.execute("INSERT INTO topics (topic_id, description, prompt, public_access) VALUES (%s, %s, %s, %s)",
-                    (args.topic_id, args.description, args.prompt, args.public))
+        cur.execute("INSERT INTO topics (topic_id, description, prompt, public_access, personal_data_allowed) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (args.topic_id, args.description, args.prompt, args.public, not args.no_personal_data))
         conn.commit()
         print(f"Archivio '{args.topic_id}' creato.")
     finally:
@@ -81,9 +85,10 @@ def cmd_list(_args):
     conn = _conn()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT topic_id, prompt, description FROM topics ORDER BY topic_id")
-        for topic_id, prompt, description in cur.fetchall():
-            print(f"{topic_id:30} {prompt or 'general':15} {description}")
+        cur.execute("SELECT topic_id, prompt, personal_data_allowed, description FROM topics ORDER BY topic_id")
+        for topic_id, prompt, allowed, description in cur.fetchall():
+            privacy = "dati personali" if allowed else "omissis"
+            print(f"{topic_id:30} {prompt or 'general':15} {privacy:15} {description}")
     finally:
         conn.close()
 
@@ -96,6 +101,8 @@ def main():
     add.add_argument("--description", required=True)
     add.add_argument("--prompt", default="general")
     add.add_argument("--public", action="store_true", help="documenti originali scaricabili da chiunque")
+    add.add_argument("--no-personal-data", action="store_true",
+                     help="dati personali sostituiti con omissis nelle risposte (di base ammessi)")
     add.set_defaults(fn=cmd_add)
     delete = sub.add_parser("delete")
     delete.add_argument("topic_id")

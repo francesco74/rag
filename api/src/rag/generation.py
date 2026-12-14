@@ -10,7 +10,7 @@ from common.config import settings
 from llm_provider import get_llm_provider
 from rag.context import build_context
 from rag.jsonparse import safe_json_parse
-from rag.prompts import get_topic_prompt, grader_name, load_prompt_template
+from rag.prompts import get_topic_settings, grader_name, load_prompt_template
 
 log = logging.getLogger("WORKER")
 
@@ -69,49 +69,90 @@ def resolve_citations(answer_html: str, index_to_item: dict) -> str:
     return re.sub(pattern, replace_match, answer_html)
 
 
-# Prompt i cui archivi non devono mai restituire dati personali: oltre alla regola nel
-# prompt (e al motivo "privacy" del suo grader), un filtro deterministico sostituisce con
-# "omissis" i dati riconoscibili dalla forma: codice fiscale, IBAN, indirizzi email.
+# Dati personali negli archivi che non li ammettono (topics.personal_data_allowed = 0):
+# la risposta passa per remove_personal_data. Prima le espressioni regolari tolgono i
+# dati riconoscibili dalla forma (codice fiscale, IBAN, email, nomi preceduti da un
+# titolo: "Ing. Mario Rossi" -> "Ing. omissis"), poi una chiamata al modello del grader
+# elenca i dati personali rimasti e il codice li sostituisce. Il generatore e il grader
+# non se ne occupano più: il grader aveva promosso risposte con il nome del dirigente.
 OMISSIS = "omissis"
-PROMPTS_WITH_OMISSIS = {"atti"}
 _PERSONAL_DATA = (
     re.compile(r"\b[A-Z]{6}\d{2}[ABCDEHLMPRST]\d{2}[A-Z]\d{3}[A-Z]\b", re.IGNORECASE),  # codice fiscale
     re.compile(r"\bIT\s?\d{2}\s?[A-Z](?:\s?\d){10}(?:\s?[0-9A-Z]){12}\b", re.IGNORECASE),  # IBAN italiano
     re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b"),  # email e PEC
 )
+# Titoli che negli atti precedono il nome di una persona; anche in sequenza ("Dott. Ing.").
+_TITLE = (r"(?i:dott\.ssa|dr\.ssa|prof\.ssa|sig\.ra|dott\.|dr\.|ing\.|arch\.|geom\.|geol\.|avv\."
+          r"|sig\.|prof\.|rag\.|per\.\s?ind\."
+          r"|architett[oa]\b|ingegnere\b|dottor(?:e|essa)?\b|geometra\b|geolog[oa]\b|avvocat[oa]\b"
+          r"|signor[ae]?\b|professor(?:e|essa)?\b|ragionier[ea]\b)")
+# Parola di un nome: iniziale maiuscola (anche tutto maiuscolo: "SALETTI"), apostrofi
+# ("D'Angelo"); tra le parole le particelle minuscole dei cognomi ("Paolo del Debbio").
+_NAME_WORD = r"[A-ZÀ-Ý][A-Za-zÀ-ÿ'’]+"
+_PARTICLE = r"(?:de|del|della|dei|degli|di|da|dal|dalla|la|lo|le|van|von)"
+_TITLED_NAME = re.compile(
+    rf"\b((?:{_TITLE}\s*)+)({_NAME_WORD}(?:\s+(?:{_PARTICLE}\s+)?{_NAME_WORD}){{0,3}})")
 
 
 def with_omissis(text):
     """Sostituisce con "omissis" i dati personali riconoscibili dalla forma."""
     for pattern in _PERSONAL_DATA:
         text = pattern.sub(OMISSIS, text)
-    return text
+    return _TITLED_NAME.sub(lambda m: m.group(1) + OMISSIS, text)
 
 
-# Passaggi di pulizia con gli omissis prima di arrendersi (vedi evaluate_generation).
-REDACTION_PASSES = 2
+class PersonalDataSchema(BaseModel):
+    personal_data: list[str]
 
 
-class RedactedSchema(BaseModel):
-    answer: str
+# Elementi da non sostituire anche se il modello li elenca: riferimenti [3], numeri.
+_NOT_PERSONAL = re.compile(r"[\d\s\[\],.;:/-]*")
 
 
-def redact_personal_data(answer, task_id="UNKNOWN"):
-    """La risposta con i dati personali sostituiti da omissis (prompts/redactor), con il
-    modello del grader: lavora sul solo testo della risposta, quindi è una chiamata breve.
-    I riferimenti [n] restano numerici. Solleva un'eccezione se il modello non risponde."""
-    prompt = load_prompt_template("redactor").format(answer=answer)
-    raw = get_llm_provider().generate_json(
-        settings.grader_model_name, prompt,
-        temperature=0.0,
-        max_tokens=settings.answer_max_tokens,
-        thinking_level=settings.grader_thinking_level,
-        response_schema=RedactedSchema,
-    )
-    text = str(safe_json_parse(raw, task_id=task_id).get("answer") or "").strip()
-    if not text:
-        raise ValueError("risposta ripulita vuota")
-    return with_omissis(text)
+def replace_personal_data(text, items):
+    """Sostituisce con omissis ogni elemento di items trovato in text, dal più lungo
+    (così "Mario Rossi" non resta "Mario omissis"), senza distinguere maiuscole e
+    minuscole e con qualunque spaziatura tra le parole; solo parole intere ("Rossi" non
+    tocca "Rossini"). Restituisce (testo, quanti elementi sono stati trovati)."""
+    found = 0
+    distinct = {str(item).strip() for item in items or [] if item}
+    for item in sorted(distinct, key=len, reverse=True):
+        words = item.split()
+        if len(item) < 2 or item.lower() == OMISSIS or _NOT_PERSONAL.fullmatch(item):
+            continue
+        pattern = r"(?<!\w)" + r"\s+".join(re.escape(w) for w in words) + r"(?!\w)"
+        text, n = re.subn(pattern, OMISSIS, text, flags=re.IGNORECASE)
+        found += 1 if n else 0
+    return text, found
+
+
+def remove_personal_data(text, task_id="UNKNOWN"):
+    """Il testo con i dati personali sostituiti da omissis: espressioni regolari, poi la
+    lista dei dati rimasti chiesta al modello del grader (prompts/personal_data), che
+    vede la sola risposta. Se la chiamata non riesce restano le sole espressioni
+    regolari, con un avviso nel log. Nel log solo i conteggi, mai i dati."""
+    cleaned = with_omissis(text)
+    by_form = cleaned != text
+    try:
+        prompt = load_prompt_template("personal_data").format(text=cleaned)
+        raw = get_llm_provider().generate_json(
+            settings.grader_model_name, prompt,
+            temperature=0.0,
+            max_tokens=settings.answer_max_tokens,
+            thinking_level=settings.grader_thinking_level,
+            response_schema=PersonalDataSchema,
+        )
+        items = safe_json_parse(raw, task_id=task_id).get("personal_data") or []
+        if not isinstance(items, list):
+            raise ValueError(f"personal_data non è una lista: {type(items).__name__}")
+    except Exception as e:
+        log.warning(f"[{task_id}] [OMISSIS] Ricerca dei dati personali non riuscita ({e}): "
+                    f"restano le sole espressioni regolari.")
+        return cleaned
+    cleaned, found = replace_personal_data(cleaned, items)
+    log.info(f"[{task_id}] [OMISSIS] Espressioni regolari: {'dati sostituiti' if by_form else 'nulla'}; "
+             f"modello: {len(items)} elementi indicati, {found} sostituiti.")
+    return cleaned
 
 
 def generate_answer(query, rich_context, topic_id, search_queries=None,
@@ -121,7 +162,7 @@ def generate_answer(query, rich_context, topic_id, search_queries=None,
 
     search_queries / coverage_targets: le facce in cui il rewriter ha scomposto
     la domanda e le entità da coprire. PRIMA non venivano passate, e questo
-    rendeva la RULE FOR PARTIAL CONTEXT del prompt di fatto inapplicabile: la
+    rendeva la COVERAGE RULE del prompt di fatto inapplicabile: la
     standalone_query è deliberatamente generica ("Sono previsti lavori nei
     comuni della Garfagnana?"), quindi il modello non aveva alcuna lista di
     entità da confrontare col contesto e non poteva dichiarare le assenze.
@@ -153,7 +194,8 @@ def generate_answer(query, rich_context, topic_id, search_queries=None,
     facets = [q for q in (search_queries or []) if q]
     targets = [t for t in (coverage_targets or []) if t]
 
-    prompt_file = get_topic_prompt(topic_id)
+    topic = get_topic_settings(topic_id)
+    prompt_file = topic["prompt"]
     prompt_tmpl = load_prompt_template(prompt_file)
     fmt_kwargs = {
         "context_str": context_str,
@@ -221,12 +263,8 @@ def generate_answer(query, rich_context, topic_id, search_queries=None,
 
     log.debug(f"[{task_id}] Raw response:\n{raw[:500]}...")
 
-    if prompt_file in PROMPTS_WITH_OMISSIS:
-        raw = with_omissis(raw)
-
     base_result = {
         "prompt_name": prompt_file,  # sceglie il grader (prompts/<prompt>_grader)
-        "index_to_item": index_to_item,  # per risolvere le citazioni di una risposta ripulita
         "used_sources": list(used_sources.values()),
         "used_parent_ids": used_parent_ids,
         "context_str": context_str,
@@ -235,11 +273,15 @@ def generate_answer(query, rich_context, topic_id, search_queries=None,
 
     try:
         result_data = safe_json_parse(raw, task_id=task_id)
+        is_found = bool(result_data.get("is_found", True))
         raw_answer = str(result_data.get("answer", ""))
+        # Il messaggio di risposta non trovata non ha dati personali: niente chiamata.
+        if is_found and not topic["personal_data_allowed"]:
+            raw_answer = remove_personal_data(raw_answer, task_id)
         resolved_answer = resolve_citations(raw_answer, index_to_item)
         return {
             **base_result,
-            "is_found": bool(result_data.get("is_found", True)),
+            "is_found": is_found,
             "is_general_knowledge": bool(result_data.get("is_general_knowledge", False)),
             "answer": resolved_answer,
             # Risposta PRIMA della risoluzione delle citazioni: conserva i
@@ -251,8 +293,11 @@ def generate_answer(query, rich_context, topic_id, search_queries=None,
         }
     except json.JSONDecodeError as e:
         log.error(f"[{task_id}] Generazione JSON fallita: {e}. Output grezzo: {raw}")
+        answer = raw.strip()
+        if not topic["personal_data_allowed"]:
+            answer = remove_personal_data(answer, task_id)
         return {**base_result, "is_found": True, "is_general_knowledge": False,
-                "answer": raw.strip(), "raw_answer": raw.strip()}
+                "answer": answer, "raw_answer": answer}
 
 
 def grade_answer(query, context_snippet, answer, coverage_targets=None,
@@ -264,8 +309,7 @@ def grade_answer(query, context_snippet, answer, coverage_targets=None,
     Il grader è quello del prompt del topic (prompts/<prompt>_grader, altrimenti
     prompts/grader). Boccia: "grounding" (afferma come tratto dai documenti
     qualcosa che il contesto non sostiene), "no_answer" (nessuna informazione
-    utile), "constraints" (include ciò che la domanda esclude) e, per atti,
-    "privacy" (dati personali al posto degli omissis). La copertura parziale NON è un fallimento: se per un
+    utile), "constraints" (include ciò che la domanda esclude). La copertura parziale NON è un fallimento: se per un
     comune non risultano documenti, dirlo è la risposta corretta, non un
     difetto. missing_targets viene raccolto per sola diagnostica e finisce in
     rag_metrics, dove sui volumi distingue un problema di ingestion (documenti
@@ -360,9 +404,8 @@ def evaluate_generation(gen_result, query, coverage_targets=None, task_id="UNKNO
     (is_satisfactory, reason, missing_targets). Usata sia dal loop principale
     sia dal fallback finale, che prima ne avevano due copie divergenti.
 
-    reason ∈ {"ok", "not_found", "grounding", "no_answer", "constraints", "privacy", "general_knowledge"}
-    ("constraints": la risposta include documenti che la richiesta esclude; "privacy": dati
-    personali al posto degli omissis, solo per i prompt che li vietano)
+    reason ∈ {"ok", "not_found", "grounding", "no_answer", "constraints", "general_knowledge"}
+    ("constraints": la risposta include documenti che la richiesta esclude)
     e guida il messaggio iniettato nel retry: riformulare in modo ampio ha senso
     quando la ricerca ha fallito, non quando i documenti c'erano ma erano
     insufficienti su un aspetto specifico.
@@ -384,40 +427,21 @@ def evaluate_generation(gen_result, query, coverage_targets=None, task_id="UNKNO
 
     is_gk = bool(gen_result.get("is_general_knowledge"))
 
-    def grade():
-        try:
-            return grade_answer(
-                query,
-                gen_result.get("context_str", ""),
-                # Risposta grezza: i riferimenti numerici sono verificabili contro
-                # il contesto numerato; i filename della versione risolta no.
-                gen_result.get("raw_answer") or gen_result.get("answer", ""),
-                coverage_targets=coverage_targets,
-                is_general_knowledge=is_gk,
-                task_id=task_id,
-                prompt_name=gen_result.get("prompt_name"),
-            )
-        except Exception as e:
-            log.error(f"[{task_id}] Grader LLM failed (non-blocking): {e}. Fail-open.")
-            return {"ok": True, "reason": "ok", "missing_targets": [], "note": "grader exception"}
-
-    verdict = grade()
-
-    # Dati personali (grader di atti): invece di rifare tutta la ricerca si ripulisce la
-    # risposta con gli omissis e la si rivaluta, fino a REDACTION_PASSES volte. La
-    # risposta ripulita sostituisce quella generata (gen_result è del chiamante).
-    passes = 0
-    while not verdict["ok"] and verdict["reason"] == "privacy" and passes < REDACTION_PASSES:
-        passes += 1
-        try:
-            redacted = redact_personal_data(gen_result.get("raw_answer") or gen_result.get("answer", ""), task_id)
-        except Exception as e:
-            log.warning(f"[{task_id}] [OMISSIS] Pulizia non riuscita ({e}): resta la bocciatura per dati personali.")
-            break
-        gen_result["raw_answer"] = redacted
-        gen_result["answer"] = resolve_citations(redacted, gen_result.get("index_to_item") or {})
-        log.info(f"[{task_id}] [OMISSIS] Dati personali sostituiti con omissis (passaggio {passes}): nuova valutazione.")
-        verdict = grade()
+    try:
+        verdict = grade_answer(
+            query,
+            gen_result.get("context_str", ""),
+            # Risposta grezza: i riferimenti numerici sono verificabili contro
+            # il contesto numerato; i filename della versione risolta no.
+            gen_result.get("raw_answer") or gen_result.get("answer", ""),
+            coverage_targets=coverage_targets,
+            is_general_knowledge=is_gk,
+            task_id=task_id,
+            prompt_name=gen_result.get("prompt_name"),
+        )
+    except Exception as e:
+        log.error(f"[{task_id}] Grader LLM failed (non-blocking): {e}. Fail-open.")
+        verdict = {"ok": True, "reason": "ok", "missing_targets": [], "note": "grader exception"}
 
     missing = verdict.get("missing_targets", [])
 

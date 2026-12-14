@@ -358,6 +358,7 @@ class _TopicsTabState extends _TabState<_TopicsTab> {
     final aliases = TextEditingController(text: topic['aliases'] as String?);
     var prompt = topic['prompt'] as String? ?? 'general';
     var isPublic = topic['public_access'] as bool? ?? false;
+    var personalData = topic['personal_data_allowed'] as bool? ?? true;
     await _formDialog(
       context,
       title: 'Archivio ${topic['topic_id']}',
@@ -376,6 +377,13 @@ class _TopicsTabState extends _TabState<_TopicsTab> {
           value: isPublic,
           onChanged: (v) => setState(() => isPublic = v),
         ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Dati personali ammessi nelle risposte'),
+          subtitle: const Text('Se spento, nomi e altri dati personali diventano "omissis".'),
+          value: personalData,
+          onChanged: (v) => setState(() => personalData = v),
+        ),
       ]),
       onSave: () => run(() async {
         final body = {
@@ -383,6 +391,7 @@ class _TopicsTabState extends _TabState<_TopicsTab> {
           'aliases': aliases.text,
           'prompt': prompt,
           'public_access': isPublic,
+          'personal_data_allowed': personalData,
         };
         await api.adminRequest('PUT', '/topics/${topic['topic_id']}', body: body);
       }),
@@ -442,7 +451,8 @@ class _TopicsTabState extends _TabState<_TopicsTab> {
                 title: Text('${t['topic_id']}'),
                 subtitle: Text('${t['description']}\n'
                     'Prompt: ${t['prompt'] ?? 'general'}  ·  '
-                    'Originali ${t['public_access'] == true ? 'pubblici' : 'riservati'}'),
+                    'Originali ${t['public_access'] == true ? 'pubblici' : 'riservati'}  ·  '
+                    'Dati personali ${t['personal_data_allowed'] == false ? 'in omissis' : 'ammessi'}'),
                 childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                 children: [
                   Row(children: [

@@ -211,9 +211,9 @@ def unlock_user(user_id):
 # ==============================================================================
 
 def _available_prompts():
-    # grader (anche quelli dei singoli prompt, <nome>_grader), rewriter e pulizia con gli
-    # omissis non sono prompt di un archivio
-    reserved = {"grader", "query_rewriter", "redactor"}
+    # grader (anche quelli dei singoli prompt, <nome>_grader), rewriter e ricerca dei
+    # dati personali non sono prompt di un archivio
+    reserved = {"grader", "query_rewriter", "personal_data"}
     return sorted(p.name for p in PROMPTS_DIR.iterdir()
                   if p.is_file() and p.name not in reserved and not p.name.endswith("_grader"))
 
@@ -223,7 +223,17 @@ def _topic_fields(data):
     if prompt and prompt not in _available_prompts():
         raise ApiError(422, f"Prompt '{prompt}' inesistente")
     return (_text(data, "description", required=True, max_len=2000), _text(data, "aliases", max_len=2000),
-            prompt, _flag(data, "public_access", False))
+            prompt, _flag(data, "public_access", False), _flag(data, "personal_data_allowed", True))
+
+
+def _clear_topic_cache(topic_id):
+    """Chiede al worker di svuotare la cache semantica dell'archivio (l'API non ha
+    Qdrant): le risposte salvate prima del cambio non devono essere riproposte."""
+    try:
+        from app import celery_client  # qui: app importa questo modulo
+        celery_client.send_task("clear_topic_cache", args=[topic_id])
+    except Exception as e:
+        log.error(f"Svuotamento della cache dell'archivio '{topic_id}' non richiesto: {e}")
 
 
 def _int_or_none(data, key, default=None):
@@ -245,7 +255,8 @@ def _sub_topic_fields(data):
 @require_permission(PERM_ARCHIVES)
 def list_topics():
     with Db() as db:
-        topics = db.all("SELECT topic_id, description, aliases, prompt, public_access FROM topics ORDER BY topic_id")
+        topics = db.all("SELECT topic_id, description, aliases, prompt, public_access, personal_data_allowed "
+                        "FROM topics ORDER BY topic_id")
         subs = db.all("SELECT topic_id, sub_topic_id, description, description_long, chunk_size, chunk_overlap, "
                       "parent_chunk_size, use_markdown_splitter FROM sub_topics ORDER BY topic_id, sub_topic_id")
     by_topic = {}
@@ -253,7 +264,8 @@ def list_topics():
         by_topic.setdefault(s["topic_id"], []).append(
             {**s, "use_markdown_splitter": bool(s["use_markdown_splitter"])})
     return jsonify({"prompts": _available_prompts(), "items": [
-        {**t, "public_access": bool(t["public_access"]), "sub_topics": by_topic.get(t["topic_id"], [])}
+        {**t, "public_access": bool(t["public_access"]),
+         "personal_data_allowed": bool(t["personal_data_allowed"]), "sub_topics": by_topic.get(t["topic_id"], [])}
         for t in topics
     ]})
 
@@ -263,12 +275,15 @@ def list_topics():
 def update_topic(topic_id):
     fields = _topic_fields(_json_body())
     with Db() as db:
-        if not db.one("SELECT 1 AS ok FROM topics WHERE topic_id = %s", (topic_id,)):
+        current = db.one("SELECT personal_data_allowed FROM topics WHERE topic_id = %s", (topic_id,))
+        if not current:
             raise ApiError(404, "Archivio non trovato")
-        db.execute("UPDATE topics SET description = %s, aliases = %s, prompt = %s, public_access = %s "
-                   "WHERE topic_id = %s", (*fields, topic_id))
+        db.execute("UPDATE topics SET description = %s, aliases = %s, prompt = %s, public_access = %s, "
+                   "personal_data_allowed = %s WHERE topic_id = %s", (*fields, topic_id))
         db.commit()
     _audit(f"modificato l'archivio '{topic_id}'")
+    if bool(current["personal_data_allowed"]) != fields[-1]:
+        _clear_topic_cache(topic_id)
     return jsonify({"ok": True})
 
 

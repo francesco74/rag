@@ -285,6 +285,17 @@ class Settings:
     # fino a max_sub_queries × parents_per_query parent in tutto.
     extra_parents: bool
     extra_parents_min_prob: float
+    # Soglia RELATIVA di pertinenza (retrieve_chunks, passi 4 e 5): oltre al primo
+    # parent di ogni sottoquery, entra nel contesto solo un parent con probabilità
+    # del reranker >= relative_prob_ratio x la migliore della richiesta. 0 = spenta.
+    relative_prob_ratio: float
+
+    # Documenti chiesti per data ("la determina più recente", "le ultime 5 delibere"):
+    # retrieve_by_date. Quanti documenti senza un numero nella domanda, il massimo,
+    # e i candidati per lato (ordinati per data e per somiglianza) quando c'è un argomento.
+    date_order_documents: int
+    date_order_max_documents: int
+    date_order_pool: int
 
     mmr_similarity_threshold: float
     boilerplate_similarity_threshold: float
@@ -613,6 +624,11 @@ def load_settings() -> Settings:
         extra_parents = os.environ.get("EXTRA_PARENTS", "true").strip().lower()
                         not in ("0", "false", "no", "off"),
         extra_parents_min_prob = float(os.environ.get("EXTRA_PARENTS_MIN_PROB") or 0.5),
+        relative_prob_ratio = max(0.0, min(1.0, float(os.environ.get("RELATIVE_PROB_RATIO") or 0.2))),
+
+        date_order_documents = max(1, int(os.environ.get("DATE_ORDER_DOCUMENTS") or 5)),
+        date_order_max_documents = max(1, int(os.environ.get("DATE_ORDER_MAX_DOCUMENTS") or 10)),
+        date_order_pool = max(1, int(os.environ.get("DATE_ORDER_POOL") or 40)),
 
         mmr_similarity_threshold = float(os.environ.get("MMR_SIMILARITY_THRESHOLD") or 0.92),
         boilerplate_similarity_threshold = float(os.environ.get("BOILERPLATE_SIMILARITY_THRESHOLD") or 0.55),

@@ -4,6 +4,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import time
 from concurrent.futures import as_completed, ThreadPoolExecutor
 
@@ -88,9 +89,14 @@ def retrieve_chunks(search_queries, vectors_list, keywords, topic_id, selected_s
                      rerank_size=None,
                      parents_per_query=None,
                      concepts=None,
+                     order=None,
                      task_id="UNKNOWN"):
     """
     Recupera, fonde e riordina i chunk dal Vector DB in modo sicuro.
+
+    order: documenti chiesti per data ("la determina più recente"), dal rewriter
+        ({"direction", "count", "subject"}): si cercano ordinati per data invece
+        che per somiglianza (_retrieve_by_date), con gli stessi filtri.
 
     concepts: concetti del dizionario trovati per la domanda; nella ricerca
         testuale i loro alias valgono come alternative (vedi build_keyword_groups).
@@ -222,6 +228,10 @@ def retrieve_chunks(search_queries, vectors_list, keywords, topic_id, selected_s
                         key=key,
                         match=models.MatchValue(value=value)
                     ))
+
+        if order:
+            return _retrieve_by_date(order, search_queries, vectors_list, topic_id, must_conditions,
+                                     semantic_threshold, exclude_parent_ids or set(), task_id)
 
         # ==========================================================
         # 1. FUNZIONI DI RICERCA (Con Exception Handling Interno)
@@ -488,6 +498,25 @@ def retrieve_chunks(search_queries, vectors_list, keywords, topic_id, selected_s
             + f". Migliori: {sorted((round(v, 3) for v in parent_best_score.values()), reverse=True)[:8]}"
         )
 
+        # ==========================================================
+        # 3ter. SOGLIA RELATIVA DI PERTINENZA
+        #
+        # MIN_PROB_THRESHOLD è assoluta e bassa (0.02): una sottoquery che non
+        # trova nulla di pertinente porta comunque i suoi parent a 0.06-0.08,
+        # e la redistribuzione riempiva gli slot liberi con quelli. Ora, oltre
+        # al PRIMO parent di ogni sottoquery (garantito: un comune o un ufficio
+        # con poco materiale deve restare rappresentato), entra solo chi arriva
+        # ad almeno RELATIVE_PROB_RATIO x la probabilità migliore della
+        # richiesta. Un parent senza giudizio del reranker non viene escluso.
+        # ==========================================================
+        best_prob = max((p for p, _ in parent_rerank_best.values()), default=0.0)
+        min_pertinent = settings.relative_prob_ratio * best_prob
+        not_pertinent: set[str] = set()
+
+        def is_pertinent(pid):
+            judged = parent_rerank_best.get(pid)
+            return judged is None or judged[0] >= min_pertinent
+
         if exclude_parent_ids:
             log.info(f"[{task_id}] [EXCLUDE] {excluded_count} chunk scartati (parent già usati in tentativi precedenti: {len(exclude_parent_ids)}).")
 
@@ -533,6 +562,9 @@ def retrieve_chunks(search_queries, vectors_list, keywords, topic_id, selected_s
                     continue
                 seen_parents_this_query.add(pid)
                 if pid not in already_selected:
+                    if selected_for_query and not is_pertinent(pid):
+                        not_pertinent.add(pid)
+                        continue
                     already_selected.add(pid)
                     selected_for_query.append(pid)
                     if len(selected_for_query) >= parents_per_query:
@@ -578,6 +610,9 @@ def retrieve_chunks(search_queries, vectors_list, keywords, topic_id, selected_s
                         continue
                     seen_parents.add(pid)
                     if pid not in already_selected:
+                        if not is_pertinent(pid):
+                            not_pertinent.add(pid)
+                            continue
                         reserve.append(pid)
                         pid_owner_query.setdefault(pid, q_idx)
                 reserve_per_query.append(reserve)
@@ -657,6 +692,13 @@ def retrieve_chunks(search_queries, vectors_list, keywords, topic_id, selected_s
             n_mmr_candidates = len(reserve_pool)
             n_mmr_penalized = sum(1 for d in mmr_debug if d["penalized"])
  
+        not_pertinent -= already_selected
+        if not_pertinent:
+            log.info(
+                f"[{task_id}] [PERTINENZA] {len(not_pertinent)} parent esclusi: probabilità sotto "
+                f"{min_pertinent:.3f} ({settings.relative_prob_ratio} x migliore {best_prob:.3f})."
+            )
+
         # ==========================================================
         # 5ter. POSTI EXTRA PER PERTINENZA
         #
@@ -706,6 +748,7 @@ def retrieve_chunks(search_queries, vectors_list, keywords, topic_id, selected_s
             "n_mmr_penalized": n_mmr_penalized,
             "n_parents_selected": len(already_selected),
             "n_extra_parents": n_extra_parents,
+            "n_not_pertinent": len(not_pertinent),
             # Tempi (secondi) per il riepilogo della richiesta: ricerca
             # vettoriale + testuale in parallelo, poi rerank di tutte le sotto-query.
             "t_search_s": round(t_search, 3),
@@ -756,109 +799,502 @@ def retrieve_chunks(search_queries, vectors_list, keywords, topic_id, selected_s
         )
  
  
-        # ==========================================================
-        # 7. RECUPERO PARENT DOCUMENTS (dal DB)
-        # ==========================================================
-        parent_records = []
-        conn = get_db_connection()
-        if not conn:
-            return [], [], retrieval_stats
- 
-        try:
-            log.debug(f"Parent ID da recuperare da DB: {final_parent_ids_ordered}")
-
-            format_strings = ','.join(['%s'] * len(final_parent_ids_ordered))
-            sql = f"""
-                SELECT id, topic_id, sub_topic_id, source, file_name, content, metadata
-                FROM parent_documents
-                WHERE id IN ({format_strings})
-            """
-            with conn.cursor(dictionary=True) as cursor:
-                cursor.execute(sql, tuple(final_parent_ids_ordered))
-                parent_records = cursor.fetchall()
-
-            log.debug(f"Record restituiti dal DB: {len(parent_records)}")
-            if not parent_records:
-                log.error(
-                    f"MySQL ha restituito 0 record per {len(final_parent_ids_ordered)} parent_id. "
-                    f"Primo ID cercato: {final_parent_ids_ordered[0] if final_parent_ids_ordered else 'N/A'}. "
-                    f"Verificare tipo colonna id e sincronizzazione Qdrant↔MySQL."
-                )
-        finally:
-            conn.close()
- 
-        # Riordina i parent nell'ordine in cui sono stati aggiunti
-        # (rispetta la priorità per sottoquery)
-        pid_to_record = {r['id']: r for r in parent_records}
-        parent_records = [pid_to_record[pid] for pid in final_parent_ids_ordered if pid in pid_to_record]
- 
- 
-        # ==========================================================
-        # 8. FORMATTAZIONE OUTPUT
-        # ==========================================================
-        rich_context = []
-        unique_sources_map = {}
- 
-        for p_doc in parent_records:
-            source = p_doc.get("source", "Fonte_Sconosciuta")
-            file_name = p_doc.get("file_name", "File_Sconosciuto")
-            sub_topic_id = p_doc.get("sub_topic_id", "")
-            # Rientri e allineamenti dell'OCR (&nbsp; a decine) sono token
-            # sprecati per l'LLM: si tolgono qui, prima di misurare e ritagliare
-            # i passaggi, così lo spazio recuperato va ad altri documenti.
-            content = clean_ocr_text(p_doc.get("content", "")).strip()
-
-            # Data del documento (per "Date:") e metadati da mostrare al
-            # generatore, dal JSON dei metadati salvato in MySQL.
-            doc_date, doc_metadata = document_context_metadata(p_doc.get("metadata"))
-
-            if content:
-                pid = p_doc.get("id")
-                # Pezzi ripuliti come il parent, così si ritrovano nel testo
-                # pulito; gli offset si riferiscono al testo originale e non
-                # valgono più (resta la ricerca testuale, tollerante agli spazi).
-                matched_snippets = [
-                    {**{k: v for k, v in s.items() if k not in ("start_char", "end_char")},
-                     "content": clean_ocr_text(s["content"])}
-                    for s in parent_top_snippets.get(pid, []) if s.get("content")
-                ]
-                q_idx = pid_to_query_idx.get(pid, 0)
-                # Testi delle sottoquery che hanno recuperato questo parent:
-                # è PROVENIENZA della ricerca, non attribuzione del contenuto.
-                retrieved_by = [
-                    search_queries[i]
-                    for i in sorted(parent_retrieved_by.get(pid, {q_idx}))
-                    if i < len(search_queries)
-                ]
-                rich_context.append({
-                    "parent_id": pid,
-                    "content": content,
-                    "source": source,
-                    "date": doc_date,
-                    "metadata": doc_metadata,
-                    "file_name": file_name,
-                    "sub_topic": sub_topic_id,
-                    "matched_snippets": matched_snippets,
-                    # Chi ha "vinto" questo parent in quota: è l'asse su cui
-                    # l'allocatore garantisce l'equità del contesto.
-                    "query_idx": q_idx,
-                    "query_text": search_queries[q_idx] if q_idx < len(search_queries) else "",
-                    "retrieved_by": retrieved_by,
-                    "score": parent_best_score.get(pid, 0.0),
-                })
-                if source not in unique_sources_map:
-                    unique_sources_map[source] = {
-                        "source": source, "sub_topic": sub_topic_id, "file_name": file_name,
-                        "date": doc_date, "parent_id": p_doc.get("id"),
-                    }
- 
-        log.info(f"=== Retrieval completata. Parent al generatore: {len(rich_context)} ===")
-        retrieval_stats["n_parents_final"] = len(rich_context)
-        return rich_context, list(unique_sources_map.values()), retrieval_stats
+        return _build_rich_context(final_parent_ids_ordered, pid_to_query_idx, parent_top_snippets,
+                                   parent_best_score, parent_retrieved_by, search_queries, retrieval_stats)
  
     except Exception as e:
         log.critical(f"Errore critico nel Retrieval: {e}", exc_info=True)
         return [], [], {}
+
+
+# ==============================================================================
+# DOCUMENTI PER DATA ("la determina più recente", "le ultime 5 delibere")
+#
+# La ricerca per somiglianza non sa quale documento è il più recente: alla domanda
+# "la determina più recente" rispondeva con gli atti che contengono "ultima" o
+# "recente" ("l'ultima seduta di gara"). Qui i documenti si prendono in ordine di
+# data (indice DATETIME su "data"), uno per atto, con gli stessi filtri della
+# ricerca. Con un argomento ("gli ultimi atti sulla viabilità") i candidati sono i
+# più simili all'argomento più i più recenti; il reranker tiene quelli pertinenti,
+# che poi si ordinano per data.
+#
+# Atto e file: negli archivi di Sicr@Web ogni file di un atto (la determina e i suoi
+# allegati) ha una source propria, "sicraweb://<uid>::<file>", con i metadati
+# dell'atto (data, numero, oggetto). L'atto è la parte prima di "::": un atto occupa
+# un solo posto, e del contesto fa parte il suo documento principale (il file con
+# numero e data dell'atto nel nome: doc_<uid>_det_01911_10-12-2026.pdf), non il
+# primo allegato trovato. Le source senza "::" sono un atto ciascuna.
+# ==============================================================================
+DATE_FIELD = "data"
+# Gruppi (file) chiesti a Qdrant per ogni atto voluto: gli allegati di uno stesso
+# atto occupano più gruppi.
+FILES_PER_ACT = 4
+
+
+def _act_key(source):
+    """L'atto di una source: la parte prima di "::" (sicraweb://<uid>::<file> -> sicraweb://<uid>)."""
+    return (source or "").split("::", 1)[0]
+
+
+def _one_per_act(points, limit=None):
+    """Il primo punto di ogni atto, nell'ordine dato; al più limit atti."""
+    seen, out = set(), []
+    for pt in points:
+        key = _act_key((pt.payload or {}).get("source"))
+        if key and key not in seen:
+            seen.add(key)
+            out.append(pt)
+            if limit and len(out) >= limit:
+                break
+    return out
+
+
+def _doc_sort_key(payload):
+    """(data, numero) per ordinare i documenti: nello stesso giorno decide il numero dell'atto."""
+    p = payload or {}
+    numero = re.sub(r"\D", "", str(p.get("numero") or ""))[:12]
+    return (str(p.get(DATE_FIELD) or ""), int(numero) if numero else -1)
+
+
+def _documents_by_date(must_conditions, direction, limit, task_id="UNKNOWN"):
+    """Un punto per atto, gli atti in ordine di data (desc: dal più recente).
+    Gli atti senza data restano fuori: non hanno un posto nell'ordine."""
+    flt = models.Filter(must=list(must_conditions),
+                        must_not=[models.IsEmptyCondition(is_empty=models.PayloadField(key=DATE_FIELD))])
+    order_by = models.OrderBy(key=DATE_FIELD, direction=(models.Direction.DESC if direction == "desc"
+                                                         else models.Direction.ASC))
+    try:
+        res = state.qdrant_client.query_points_groups(
+            collection_name=QDRANT_COLLECTION,
+            query=models.OrderByQuery(order_by=order_by),
+            group_by="source",
+            group_size=1,
+            limit=limit * FILES_PER_ACT,
+            query_filter=flt,
+            with_payload=True,
+        )
+        return _one_per_act([g.hits[0] for g in res.groups if g.hits], limit)
+    except Exception as e:
+        log.warning(f"[{task_id}] [ORDINE] Ricerca a gruppi ordinata non riuscita ({e}): ripiego sullo scroll.")
+    # Ripiego: punti in ordine di data, poi il primo di ogni atto.
+    points, _ = state.qdrant_client.scroll(
+        collection_name=QDRANT_COLLECTION, scroll_filter=flt, limit=min(limit * 50, 2000),
+        order_by=order_by, with_payload=True, with_vectors=False,
+    )
+    return _one_per_act(points, limit)
+
+
+def _rerank_probabilities(query, texts, task_id="UNKNOWN"):
+    """Probabilità 0..1 del reranker per ogni testo, nell'ordine dei testi."""
+    if not texts:
+        return []
+    pool = get_reranker_pool()
+    instance = pool[0] if pool else None
+    try:
+        if instance is None:
+            raise RuntimeError("nessun reranker disponibile")
+        results = instance.rerank(query, texts)
+    except Exception as e:
+        log.warning(f"[{task_id}] [RERANK_FALLBACK] Reranker in errore sui documenti per data: {e}. "
+                    f"Uso il riordino lessicale.")
+        results = _LEXICAL.rerank(query, texts)
+    probs = [0.0] * len(texts)
+    for r in results:
+        prob = getattr(r, "probability", None)
+        probs[r.index] = prob if prob is not None else safe_sigmoid(r.score)
+    return probs
+
+
+def _pertinent_by_date(subject, subject_vector, must_conditions, direction, semantic_threshold,
+                       task_id="UNKNOWN"):
+    """Atti sull'argomento. Candidati: i più simili all'argomento (argomenti rari; anche
+    senza data) e i più recenti per data (argomenti comuni), un punto per atto; il
+    reranker tiene quelli pertinenti. Restituisce (punti pertinenti, numero di candidati,
+    atti trovati per somiglianza: per questi il pezzo è il passaggio sull'argomento, anche
+    in un allegato; probabilità del reranker per atto)."""
+    candidates = {}
+    if subject_vector is not None:
+        try:
+            res = state.qdrant_client.query_points_groups(
+                collection_name=QDRANT_COLLECTION,
+                query=subject_vector,
+                group_by="source",
+                group_size=1,
+                limit=settings.date_order_pool * FILES_PER_ACT,
+                score_threshold=semantic_threshold,
+                query_filter=models.Filter(must=list(must_conditions)),
+                search_params=models.SearchParams(quantization=models.QuantizationSearchParams(
+                    rescore=True, oversampling=settings.qdrant_oversampling)),
+                with_payload=True,
+            )
+            # Gruppi dal più simile: per ogni atto resta il file più simile. Restano
+            # anche gli atti senza data: occupano i posti che quelli con data lasciano.
+            similar = [g.hits[0] for g in res.groups if g.hits and g.hits[0].payload]
+            for pt in _one_per_act(similar, settings.date_order_pool):
+                candidates[_act_key(pt.payload.get("source"))] = pt
+        except Exception as e:
+            log.error(f"[{task_id}] [ORDINE] Ricerca per somiglianza all'argomento non riuscita: {e}")
+    by_similarity = set(candidates)
+    for pt in _documents_by_date(must_conditions, direction, settings.date_order_pool, task_id):
+        candidates.setdefault(_act_key((pt.payload or {}).get("source")), pt)
+
+    points = [pt for key, pt in candidates.items() if key]
+    texts = []
+    for pt in points:
+        p = pt.payload or {}
+        # L'oggetto dell'atto descrive tutto il documento; il pezzo trovato può essere
+        # un passaggio qualsiasi (per i più recenti per data lo è sempre).
+        text = normalize_ws(f"{p.get('oggetto') or ''}\n{p.get('content') or ''}")
+        texts.append(text[:settings.rerank_truncate])
+    probs = _rerank_probabilities(subject, texts, task_id)
+    best = max(probs, default=0.0)
+    threshold = max(settings.min_prob_threshold, settings.relative_prob_ratio * best)
+    pertinent = [pt for pt, prob in zip(points, probs) if prob >= threshold]
+    undated = sum(1 for pt in pertinent if not (pt.payload or {}).get(DATE_FIELD))
+    log.info(f"[{task_id}] [ORDINE] Argomento '{subject}': {len(pertinent)} documenti pertinenti "
+             f"({undated} senza data) su {len(points)} candidati (soglia {threshold:.3f}, "
+             f"migliore {best:.3f}).")
+    prob_of = {_act_key((pt.payload or {}).get("source")): prob for pt, prob in zip(points, probs)}
+    return pertinent, len(points), by_similarity, prob_of
+
+
+def _similar_undated(vector, must_conditions, limit, semantic_threshold, task_id="UNKNOWN"):
+    """I documenti senza data più simili alla domanda, un punto per atto, dal più simile:
+    riempiono i posti che i documenti con data lasciano liberi."""
+    if vector is None or limit <= 0:
+        return []
+    flt = models.Filter(must=list(must_conditions) + [
+        models.IsEmptyCondition(is_empty=models.PayloadField(key=DATE_FIELD))])
+    try:
+        res = state.qdrant_client.query_points_groups(
+            collection_name=QDRANT_COLLECTION,
+            query=vector,
+            group_by="source",
+            group_size=1,
+            limit=limit * FILES_PER_ACT,
+            score_threshold=semantic_threshold,
+            query_filter=flt,
+            search_params=models.SearchParams(quantization=models.QuantizationSearchParams(
+                rescore=True, oversampling=settings.qdrant_oversampling)),
+            with_payload=True,
+        )
+        return _one_per_act([g.hits[0] for g in res.groups if g.hits], limit)
+    except Exception as e:
+        log.error(f"[{task_id}] [ORDINE] Ricerca dei documenti senza data non riuscita: {e}")
+        return []
+
+
+def _main_documents(topic_id, hits):
+    """Il documento principale di ogni atto: {source del punto: source del documento
+    principale}. È il file con numero e data dell'atto nel nome (doc_<uid>_det_01911_
+    10-12-2026.pdf), tra i file dello stesso atto; se non c'è, resta il file del punto."""
+    out = {}
+    wanted = {}  # atto -> [(source del punto, numero, data)]
+    for h in hits:
+        p = h.payload or {}
+        src = p.get("source") or ""
+        out[src] = src
+        numero = re.sub(r"\D", "", str(p.get("numero") or ""))
+        if "::" in src and numero:
+            wanted.setdefault(_act_key(src), []).append((src, numero, str(p.get(DATE_FIELD) or "")[:10]))
+    if not wanted:
+        return out
+    conn = get_db_connection()
+    if not conn:
+        return out
+    try:
+        # LIKE sul prefisso (usa l'indice su source); il confronto esatto è qui sotto.
+        likes = " OR ".join(["source LIKE %s"] * len(wanted))
+        sql = f"SELECT DISTINCT source FROM parent_documents WHERE topic_id = %s AND ({likes})"
+        with conn.cursor(dictionary=True) as cursor:
+            cursor.execute(sql, (topic_id, *[f"{key}::%" for key in wanted]))
+            rows = cursor.fetchall()
+    except Exception as e:
+        # Senza documento principale resta il file trovato: il contesto c'è comunque.
+        log.error(f"Ricerca dei documenti principali degli atti non riuscita: {e}")
+        return out
+    finally:
+        conn.close()
+    files = {}
+    for r in rows:
+        src = r["source"] or ""
+        if src.startswith(_act_key(src) + "::") and _act_key(src) in wanted:
+            files.setdefault(_act_key(src), []).append(src)
+    for key, items in wanted.items():
+        for src, numero, data in items:
+            if len(data) != 10:
+                continue
+            # "..._01911_10-12-2026.pdf": numero (anche con zeri davanti) e data dell'atto.
+            name_date = "-".join(reversed(data.split("-")))
+            main_name = re.compile(rf"(?<!\d)0*{numero}_{re.escape(name_date)}(?!\d)")
+            mains = sorted(f for f in files.get(key, []) if main_name.search(f.split("::", 1)[1]))
+            if mains:
+                out[src] = mains[0]
+    return out
+
+
+def _first_parents(topic_id, sources, per_doc):
+    """Le prime per_doc sezioni (parent) di ogni documento: {source: [(id, content), ...]}."""
+    if not sources:
+        return {}
+    conn = get_db_connection()
+    if not conn:
+        return {}
+    try:
+        marks = ",".join(["%s"] * len(sources))
+        sql = (f"SELECT id, source, parent_index, content FROM parent_documents "
+               f"WHERE topic_id = %s AND source IN ({marks}) AND parent_index < %s "
+               f"ORDER BY source, parent_index")
+        with conn.cursor(dictionary=True) as cursor:
+            cursor.execute(sql, (topic_id, *sources, per_doc))
+            rows = cursor.fetchall()
+    finally:
+        conn.close()
+    out = {}
+    for r in rows:
+        out.setdefault(r["source"], []).append((r["id"], r["content"] or ""))
+    return out
+
+
+def _opening(text, size=400):
+    """L'inizio del testo, fino all'ultimo a capo o spazio: àncora dei pezzi di una sezione."""
+    head = (text or "")[:size]
+    cut = max(head.rfind("\n"), head.rfind(" "))
+    return head[:cut] if cut > 50 else head
+
+
+def _retrieve_by_date(order, search_queries, vectors_list, topic_id, must_conditions,
+                      semantic_threshold, exclude_parent_ids, task_id="UNKNOWN"):
+    """Contesto per una domanda sui documenti per data: i count documenti in ordine di
+    data (con un argomento, solo quelli pertinenti), ciascuno con le sue prime sezioni
+    (intestazione, oggetto e, per gli atti brevi, il dispositivo).
+
+    Documenti senza data: se quelli con data non bastano a riempire i count posti, i
+    posti liberi vanno ai documenti senza data più pertinenti (più simili, senza
+    argomento), dopo quelli con data. Quando entrano, i posti sono almeno
+    DATE_ORDER_DOCUMENTS: il generatore confronta le date scritte nel testo, e con un
+    solo documento senza data non avrebbe nulla da confrontare."""
+    started = time.perf_counter()
+    direction = order["direction"]
+    count = min(order.get("count") or settings.date_order_documents, settings.date_order_max_documents)
+    subject = order.get("subject")
+    per_doc = 2 if count <= 3 else 1
+    newest = direction == "desc"
+
+    # Il vettore dell'argomento, o della domanda quando l'argomento non c'è.
+    query_vector = vectors_list[0] if vectors_list else None
+    prob_of = {}
+    if subject:
+        hits, n_candidates, by_similarity, prob_of = _pertinent_by_date(
+            subject, query_vector, must_conditions, direction, semantic_threshold, task_id)
+    else:
+        by_similarity = set()
+        hits = _documents_by_date(must_conditions, direction, count, task_id)
+        n_candidates = len(hits)
+        boundary = (hits[-1].payload or {}).get(DATE_FIELD) if len(hits) >= count else None
+        if boundary:
+            # Molti atti hanno la stessa data: per scegliere tra quelli del giorno di
+            # confine conta il numero, quindi si prendono tutti quelli di quel giorno.
+            same_day = _documents_by_date(
+                list(must_conditions) + [models.FieldCondition(
+                    key=DATE_FIELD, range=models.DatetimeRange(gte=boundary, lte=boundary))],
+                direction, settings.date_order_pool, task_id)
+            by_act = {_act_key((h.payload or {}).get("source")): h for h in hits}
+            for h in same_day:
+                by_act.setdefault(_act_key((h.payload or {}).get("source")), h)
+            hits = list(by_act.values())
+            n_candidates = len(hits)
+
+    dated = [h for h in hits if (h.payload or {}).get(DATE_FIELD)]
+    dated.sort(key=lambda h: _doc_sort_key(h.payload), reverse=newest)
+    dated = dated[:count]
+    undated = []
+    if len(dated) < count:
+        slots = min(max(count, settings.date_order_documents), settings.date_order_max_documents)
+        if subject:
+            undated = [h for h in hits if not (h.payload or {}).get(DATE_FIELD)]
+            undated.sort(key=lambda h: prob_of.get(_act_key((h.payload or {}).get("source")), 0.0),
+                         reverse=True)
+            undated = undated[:slots - len(dated)]
+        else:
+            undated = _similar_undated(query_vector, must_conditions, slots - len(dated),
+                                       semantic_threshold, task_id)
+            by_similarity |= {_act_key((h.payload or {}).get("source")) for h in undated}
+    hits = dated + undated
+    t_search = time.perf_counter() - started
+
+    label = ("documenti in ordine di data, dal più recente" if newest
+             else "documenti in ordine di data, dal meno recente")
+    if subject:
+        label = f"{subject} ({label})"
+    retrieval_stats = {
+        "order": direction, "order_count": count, "order_subject": subject,
+        "n_candidates": n_candidates, "n_undated": len(undated), "t_search_s": round(t_search, 3),
+    }
+    main_of = _main_documents(topic_id, hits)
+
+    def _file(src):
+        return (src or "").split("::", 1)[-1]
+
+    def _when(h):
+        p = h.payload or {}
+        if p.get(DATE_FIELD):
+            return p.get(DATE_FIELD)
+        if subject:
+            return f"senza data, pertinenza {prob_of.get(_act_key(p.get('source')), 0.0):.2f}"
+        return f"senza data, somiglianza {getattr(h, 'score', 0.0) or 0.0:.2f}"
+
+    log.info(f"[{task_id}] [ORDINE] {label}: " + ", ".join(
+        f"{_file(main_of.get((h.payload or {}).get('source')) or (h.payload or {}).get('source'))} "
+        f"({_when(h)})"
+        + (f" [trovato nell'allegato {_file((h.payload or {}).get('source'))}]"
+           if main_of.get((h.payload or {}).get("source")) != (h.payload or {}).get("source") else "")
+        for h in hits))
+
+    mains = [main_of.get((h.payload or {}).get("source")) for h in hits]
+    firsts = _first_parents(topic_id, sorted({m for m in mains if m}), per_doc)
+
+    final_parent_ids_ordered, parent_top_snippets = [], {}
+    for rank, h in enumerate(hits):
+        p = h.payload or {}
+        main = main_of.get(p.get("source")) or p.get("source")
+        sections = firsts.get(main, [])
+        # L'intestazione del documento principale (oggetto e, negli atti brevi, il
+        # dispositivo); con più posti, la sezione dove la ricerca ha trovato
+        # l'argomento, nel documento principale o in un allegato.
+        chosen = [(pid, _opening(content)) for pid, content in sections[:1]]  # (parent_id, snippet)
+        hit_pid = p.get("parent_id")
+        if hit_pid and _act_key(p.get("source")) in by_similarity and hit_pid not in (c[0] for c in chosen):
+            chosen.append((hit_pid, p.get("content") or ""))
+        for pid, content in sections[1:]:
+            if pid not in (c[0] for c in chosen):
+                chosen.append((pid, _opening(content)))
+        # Nell'ordine del documento principale, poi la sezione dell'allegato.
+        index = {pid: i for i, (pid, _) in enumerate(sections)}
+        chosen = chosen[:per_doc]
+        chosen.sort(key=lambda c: index.get(c[0], len(index)))
+        for i, (pid, snippet) in enumerate(chosen):
+            if pid in exclude_parent_ids or pid in parent_top_snippets:
+                continue
+            final_parent_ids_ordered.append(pid)
+            parent_top_snippets[pid] = [{"content": snippet, "score": 1.0 - 0.01 * rank}] if snippet else []
+
+    if not final_parent_ids_ordered:
+        log.warning(f"[{task_id}] [ORDINE] Nessun documento per la richiesta.")
+        return [], [], retrieval_stats
+
+    retrieval_stats["n_parents_selected"] = len(final_parent_ids_ordered)
+    # Una sola "sottoquery": tutto il contesto ai documenti per data, nell'ordine scelto.
+    pid_to_query_idx = {pid: 0 for pid in final_parent_ids_ordered}
+    parent_best_score = {pid: 1.0 - 0.01 * i for i, pid in enumerate(final_parent_ids_ordered)}
+    parent_retrieved_by = {pid: {0} for pid in final_parent_ids_ordered}
+    return _build_rich_context(final_parent_ids_ordered, pid_to_query_idx, parent_top_snippets,
+                               parent_best_score, parent_retrieved_by, [label], retrieval_stats)
+
+
+def _build_rich_context(final_parent_ids_ordered, pid_to_query_idx, parent_top_snippets,
+                        parent_best_score, parent_retrieved_by, search_queries, retrieval_stats):
+    """Parent scelti -> contesto per il generatore e fonti: testo da MySQL, nell'ordine
+    di final_parent_ids_ordered, con metadati, pezzi trovati e provenienza della ricerca."""
+    # ==========================================================
+    # 7. RECUPERO PARENT DOCUMENTS (dal DB)
+    # ==========================================================
+    parent_records = []
+    conn = get_db_connection()
+    if not conn:
+        return [], [], retrieval_stats
+ 
+    try:
+        log.debug(f"Parent ID da recuperare da DB: {final_parent_ids_ordered}")
+
+        format_strings = ','.join(['%s'] * len(final_parent_ids_ordered))
+        sql = f"""
+            SELECT id, topic_id, sub_topic_id, source, file_name, content, metadata
+            FROM parent_documents
+            WHERE id IN ({format_strings})
+        """
+        with conn.cursor(dictionary=True) as cursor:
+            cursor.execute(sql, tuple(final_parent_ids_ordered))
+            parent_records = cursor.fetchall()
+
+        log.debug(f"Record restituiti dal DB: {len(parent_records)}")
+        if not parent_records:
+            log.error(
+                f"MySQL ha restituito 0 record per {len(final_parent_ids_ordered)} parent_id. "
+                f"Primo ID cercato: {final_parent_ids_ordered[0] if final_parent_ids_ordered else 'N/A'}. "
+                f"Verificare tipo colonna id e sincronizzazione Qdrant↔MySQL."
+            )
+    finally:
+        conn.close()
+ 
+    # Riordina i parent nell'ordine in cui sono stati aggiunti
+    # (rispetta la priorità per sottoquery)
+    pid_to_record = {r['id']: r for r in parent_records}
+    parent_records = [pid_to_record[pid] for pid in final_parent_ids_ordered if pid in pid_to_record]
+ 
+ 
+    # ==========================================================
+    # 8. FORMATTAZIONE OUTPUT
+    # ==========================================================
+    rich_context = []
+    unique_sources_map = {}
+ 
+    for p_doc in parent_records:
+        source = p_doc.get("source", "Fonte_Sconosciuta")
+        file_name = p_doc.get("file_name", "File_Sconosciuto")
+        sub_topic_id = p_doc.get("sub_topic_id", "")
+        # Rientri e allineamenti dell'OCR (&nbsp; a decine) sono token
+        # sprecati per l'LLM: si tolgono qui, prima di misurare e ritagliare
+        # i passaggi, così lo spazio recuperato va ad altri documenti.
+        content = clean_ocr_text(p_doc.get("content", "")).strip()
+
+        # Data del documento (per "Date:") e metadati da mostrare al
+        # generatore, dal JSON dei metadati salvato in MySQL.
+        doc_date, doc_metadata = document_context_metadata(p_doc.get("metadata"))
+
+        if content:
+            pid = p_doc.get("id")
+            # Pezzi ripuliti come il parent, così si ritrovano nel testo
+            # pulito; gli offset si riferiscono al testo originale e non
+            # valgono più (resta la ricerca testuale, tollerante agli spazi).
+            matched_snippets = [
+                {**{k: v for k, v in s.items() if k not in ("start_char", "end_char")},
+                 "content": clean_ocr_text(s["content"])}
+                for s in parent_top_snippets.get(pid, []) if s.get("content")
+            ]
+            q_idx = pid_to_query_idx.get(pid, 0)
+            # Testi delle sottoquery che hanno recuperato questo parent:
+            # è PROVENIENZA della ricerca, non attribuzione del contenuto.
+            retrieved_by = [
+                search_queries[i]
+                for i in sorted(parent_retrieved_by.get(pid, {q_idx}))
+                if i < len(search_queries)
+            ]
+            rich_context.append({
+                "parent_id": pid,
+                "content": content,
+                "source": source,
+                "date": doc_date,
+                "metadata": doc_metadata,
+                "file_name": file_name,
+                "sub_topic": sub_topic_id,
+                "matched_snippets": matched_snippets,
+                # Chi ha "vinto" questo parent in quota: è l'asse su cui
+                # l'allocatore garantisce l'equità del contesto.
+                "query_idx": q_idx,
+                "query_text": search_queries[q_idx] if q_idx < len(search_queries) else "",
+                "retrieved_by": retrieved_by,
+                "score": parent_best_score.get(pid, 0.0),
+            })
+            if source not in unique_sources_map:
+                unique_sources_map[source] = {
+                    "source": source, "sub_topic": sub_topic_id, "file_name": file_name,
+                    "date": doc_date, "parent_id": p_doc.get("id"),
+                }
+ 
+    log.info(f"=== Retrieval completata. Parent al generatore: {len(rich_context)} ===")
+    retrieval_stats["n_parents_final"] = len(rich_context)
+    return rich_context, list(unique_sources_map.values()), retrieval_stats
 
 
 def get_reranker_pool():
