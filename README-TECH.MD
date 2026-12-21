@@ -108,7 +108,7 @@ Frontend e accesso ai documenti (stessa API, stesso database):
    | `jsonparse` | Parsing robusto del JSON degli LLM (`safe_json_parse`). |
    | `state` | Client Qdrant condiviso: creato da `worker.py` dopo il fork, i moduli lo leggono sempre come `state.qdrant_client`. |
 
-   I test (`api/tests/test_retrieval.py`, `api/tests/test_task.py`) usano Qdrant in memoria, SQLite e LLM finti, e non richiedono servizi esterni.
+   I test (`api/tests/test_retrieval.py`, `api/tests/test_task.py`, `api/tests/test_topic_search.py`) usano Qdrant in memoria, SQLite e LLM finti, e non richiedono servizi esterni.
 3. **Estrattore Massivo (`estrattore.py` - CLI / CronJob)**: Il ponte di collegamento con la suite Sicr@Web dell'Ente Locale. Invia richieste SOAP ai WS di ricerca ed estrazione, gestisce l'autenticazione applicativa ed estrae i flussi binari in sicurezza.
 4. **Wrapper Diretti (`direct.py` - CLI / Daemon)**: Scansiona la cartella di ingresso locale per i documenti caricati manualmente, mantiene la gerarchia delle cartelle convertendola in copie `topic_id/sub_topic_id` e pubblica gli eventi su RabbitMQ.
 5. **Convertitore Documentale (`converter.py` - Worker Async)**: Elabora asincronamente i PDF e le immagini. Esegue l'estrazione testuale nativa o l'OCR con il modello scelto (`OCR_PROVIDER`). L'OCR esterno parte solo su richiesta del revisore.
@@ -409,12 +409,35 @@ Sotto `/external/v1`, con chiavi proprie in `Authorization: Bearer`. Le chiavi s
 | `GET /topics` | Topic abilitati per la chiave, con le sottocategorie. |
 | `GET /topics/<topic>/documents` | Documenti del topic, a pagine (`page`, `page_size` fino a 200, `sub_topic_id`), con `id` e metadati utili. |
 | `GET /topics/<topic>/documents/<id>` | Testo del documento presente nel database (parent in ordine) e metadati. Il testo corretto in revisione compare a ingestione completata. |
+| `POST /topics/<topic>/search` | Passaggi pertinenti del topic, senza generare la risposta (vedi sotto). |
+| `GET /info` | Capacità (`topic_search`, `topic_documents`, `sessions`, `convert`, `user_filters`, `topic_upload`) e limiti, per i client che si adattano senza provare le rotte. |
 | `POST /convert` | `multipart/form-data`: `file` (pdf, png, jpg, jpeg, txt, md, docx, odt, xlsx, ods), `format=markdown\|text`. Risponde `202` con `job_id`. Basta una chiave valida, anche senza topic. |
 | `GET /convert/<job_id>` | Stato (`queued`, `running`, `completed`, `failed`) e, a fine lavoro, `content` e `pages` (lo stesso testo pagina per pagina, nello stesso formato: un elemento per pagina del PDF, uno solo per gli altri file; serve a chi deve rimettere ogni pagina al suo posto, per esempio le pagine scansionate di un PDF). Visibile solo alla chiave che lo ha creato. L'esito finale (`completed` o `failed`) si consegna una volta sola: subito dopo il lavoro viene cancellato e una nuova richiesta risponde `404`. |
 
 Un topic non abilitato risponde `403`. I metadati esposti escludono chiavi di sistema, `Header N`, campi con `_` iniziale, valori vuoti e i campi tecnici di `CONTEXT_METADATA_EXCLUDE`.
 
 La conversione è asincrona: l'API salva il file in `/data/conversions/<job_id>/` e accoda il lavoro su `da-convertire-api`; il converter usa la stessa pipeline dei documenti (testo nativo e OCR) e scrive `status.json` e `result.md`. Il file ricevuto si cancella a fine lavoro, il risultato appena consegnato; quelli mai ritirati dopo `CONVERT_RETENTION_HOURS`. I documenti d'ufficio (`converter/src/office.py`) non passano dall'OCR: docx e odt con pandoc, xlsx e ods con pandas, un foglio per sezione `##` con la prima riga piena come intestazione; le immagini incorporate si ignorano. Le conversioni usano solo il modello OCR configurato: se una pagina non riesce, il lavoro fallisce con `code: conversion_failed`. Le API esterne non hanno ancora un limite di richieste per chiave.
+
+#### Ricerca negli archivi (`external_search.py`, `topic_search.py`)
+
+Per i sistemi esterni che scrivono la risposta con il proprio LLM (atti-pa, AURA): il rag restituisce i passaggi di un topic abilitato per la chiave, **non genera**. È la stessa idea della ricerca nelle sessioni, sugli archivi permanenti (`document_chunks`).
+
+`POST /topics/<topic>/search`, corpo JSON:
+
+| Campo | Note |
+| --- | --- |
+| `query` | Obbligatoria, al massimo 2000 caratteri. |
+| `top_k` | 1-20, predefinito 8. Una voce per sezione (parent). |
+| `sub_topic_ids` | Facoltativa: solo queste sottocategorie (come il filtro della chat). |
+| `allowed_sub_topic_ids` | Facoltativa: le sottocategorie che l'utente del sistema esterno può leggere, calcolate dal chiamante con i propri permessi. Il rag le applica come filtro obbligatorio insieme al topic; con `sub_topic_ids` vale l'intersezione, e se è vuota non ci sono passaggi. |
+| `date_from`, `date_to` | Facoltative, `AAAA-MM-GG`, estremi compresi: filtro sul campo `data` di catalogo. |
+| `include_undated` | Predefinito `true`, come la chat: i documenti senza data non si escludono per assenza del dato. |
+
+Risposta: `topic_id`, `passages` (`document_id` uguale a quello di `/topics/<topic>/documents`, così il chiamante rilegge il documento intero; `sub_topic_id`, `file_name`, `parent_index`, testo della **sezione** intera in `content`, `headings`, `metadata` filtrati come negli altri elenchi, `score` 0..1 in ordine), `reranker` usato e `personal_data_allowed` del topic. Errori: `401` chiave, `403` topic non abilitato, `400` richiesta non valida, `503` indice o embedding non disponibili.
+
+- **Percorso.** Gira nell'API, non nel worker: vettori sui pezzi del topic e parole rare della domanda (indice full-text su `content`), poi il riordino di `session_search.rerank` (cross-encoder vLLM con `RERANK_PROVIDER=vllm`, altrimenti lessicale, anche come ripiego). Niente riscrittura della domanda, grader, cache semantica né rimozione del boilerplate: sono parte della chat.
+- **Dati personali.** Le risposte della chat sui topic con `personal_data_allowed = 0` passano per gli omissis; i passaggi no, come già il testo di `/documents/<id>`. Il flag nella risposta dice al sistema esterno che deve applicarli lui.
+- **Log.** Senza il testo della domanda, come per le sessioni.
 
 #### Sessioni di documenti (`external_sessions.py`)
 

@@ -5,6 +5,8 @@ con utils/manage_api_keys.py) inviate come `Authorization: Bearer <chiave>`.
     GET  /external/v1/topics                          topic abilitati per la chiave
     GET  /external/v1/topics/<topic>/documents        documenti del topic, a pagine, con i metadati
     GET  /external/v1/topics/<topic>/documents/<id>   testo del documento presente nel database
+    POST /external/v1/topics/<topic>/search           passaggi pertinenti del topic (external_search.py)
+    GET  /external/v1/info                            capacità e limiti (external_search.py)
     POST /external/v1/convert                         converte un documento in Markdown o testo
     GET  /external/v1/convert/<job_id>                stato e risultato della conversione, anche pagina per pagina (una volta sola)
 
